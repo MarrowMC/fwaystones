@@ -1,0 +1,120 @@
+namespace fwaystones
+
+// `/fwaystones` slash-command parser and Waystone Debugger output formatters.
+// Matches upstream `WaystonesEventManager`:
+// - `/fwaystones delete`              (perm_level >= 1, COMMANDS_MODERATOR)
+// - `/fwaystones forget_all`          (perm_level >= 0, self)
+// - `/fwaystones forget_all <player>` (perm_level >= 1, COMMANDS_MODERATOR)
+// - `/fwaystones reload`              (perm_level >= 2, COMMANDS_GAMEMASTER; reloads config)
+
+/// Parsed `/fwaystones` command invocation.
+@derive(Eq)
+pub enum FwCommand {
+    /// Not an `/fwaystones` command (let vanilla and other mods handle it).
+    NotOurs
+    /// `/fwaystones delete` - removes all waystones in the sender's current dimension.
+    DeleteDimension
+    /// `/fwaystones forget_all` - forgets all non-global waystones for the sender.
+    ForgetAllSelf
+    /// `/fwaystones forget_all <player>` - forgets all non-global waystones for `target_name`.
+    ForgetAllPlayer { pub target_name: str }
+    /// `/fwaystones reload` - reloads `fwaystones.*` config keys.
+    Reload
+    /// Recognized `/fwaystones` prefix with unknown subcommand or bad argument count.
+    InvalidUsage
+}
+
+/// Returns the minimum vanilla permission level (`0..=4`) required to execute `cmd`.
+@budget(max_heap_allocs: 0)
+pub fn command_required_perm(cmd: FwCommand) -> u8 {
+    match cmd {
+        .NotOurs => 0u8,
+        .DeleteDimension => 1u8,
+        .ForgetAllSelf => 0u8,
+        .ForgetAllPlayer { .. } => 1u8,
+        .Reload => 2u8,
+        .InvalidUsage => 0u8,
+    }
+}
+
+priv fn split_ascii_ws(s: str, max_tokens: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && out.len() < max_tokens {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' {
+            i += 1u64
+        }
+        let tok: str = s[start..i].clone()
+        out.push(move tok)
+    }
+    out
+}
+
+/// Parses a raw `CommandEvent.text` string (with or without leading `/`) into `FwCommand`.
+pub fn parse_fw_command(raw: str) -> FwCommand {
+    let t: str = raw.trim()
+    if t.is_empty() || t.len() > 256u64 {
+        return .NotOurs
+    }
+    let body: str = if t.byte(0u64) == '/' { t[1u64..t.len()].clone() } else { t }
+    let toks: Vec<str> = split_ascii_ws(body, 5u64)
+    if toks.is_empty() || toks[0u64] != FW_NS {
+        return .NotOurs
+    }
+    if toks.len() == 1u64 {
+        return .InvalidUsage
+    }
+    let sub: str = toks[1u64]
+    if sub == "delete" {
+        return if toks.len() == 2u64 { .DeleteDimension } else { .InvalidUsage }
+    }
+    if sub == "forget_all" {
+        if toks.len() == 2u64 {
+            return .ForgetAllSelf
+        }
+        if toks.len() == 3u64 && toks[2u64].len() <= MAX_OWNER_NAME_BYTES {
+            return .ForgetAllPlayer { target_name: toks[2u64].clone() }
+        }
+        return .InvalidUsage
+    }
+    if sub == "reload" {
+        return if toks.len() == 2u64 { .Reload } else { .InvalidUsage }
+    }
+    .InvalidUsage
+}
+
+/// Formats the `WaystoneDebuggerItem.useOn` inspection text for `w` (matches upstream).
+pub fn format_debug_waystone(w: WaystoneRecord) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("§6[§eNAME§6]§e=§3")
+    b.push_str(w.name)
+    b.push_str("\n§6[§eGLOBAL§6]§e=§3")
+    b.push_str(if w.is_global { "true" } else { "false" })
+    b.push_str("\n§6[§eHASH§6]§e=§3")
+    b.push_str(waystone_id_hex(w.id))
+    b.push_str("\n§6[§eCOLOR§6]§e=§3")
+    b.push_u64(w.color.to_u64())
+    if !uuid_is_nil(w.owner) && !w.owner_name.is_empty() {
+        b.push_str("\n§6[§eOWNER-UUID§6]§e=§3")
+        b.push_str(uuid_to_str(w.owner))
+        b.push_str("\n§6[§eOWNER-NAME§6]§e=§3")
+        b.push_str(w.owner_name)
+    } else {
+        b.push_str("\n§6[§eNO-OWNER§6]")
+    }
+    b.to_str() ?? ""
+}
+
+/// Formats the `WaystoneDebuggerItem.interactLivingEntity` inspection text for a player (matches upstream).
+pub fn format_debug_player(name: str, known_count: u64, cooldown_ticks: i32) -> str {
+    let cd: i32 = if cooldown_ticks < 0i32 { 0i32 } else { cooldown_ticks }
+    "§6[§eNAME§6]§e=§3${name}\n§6[§eKNOWN-WAYSTONES§6]§e=§3${known_count}\n§6[§eCOOLDOWN§6]§e=§3${cd}"
+}

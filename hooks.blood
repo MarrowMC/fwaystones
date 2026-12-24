@@ -1,0 +1,2572 @@
+namespace fwaystones
+
+// Marrow SDK v3 lifecycle, gameplay, networking, command, UI, and 3D render hooks
+// for `fwaystones` (unofficial Marrow port of Wraith Waystones).
+//
+// State is boxed behind an 8-byte `std.Box<LiveState>` inside `marrow.StateLease`
+// so hook stack frames stay tiny (well under Windows JVM's 1 MiB render-thread
+// stack). All server mutations are strictly server-authoritative and fail closed.
+
+/// Per-player server-side C2S rate-limit bucket (max 16 packets per 20-tick window).
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Window start server tick.
+    pub window_tick: u64
+    /// Packets accepted in the current window.
+    pub count: u16
+}
+
+/// Per-player server-side open screen tracking entry (session-only).
+@derive(Copy, Eq)
+pub struct OpenSession {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Open screen kind.
+    pub kind: ScreenKind
+    /// Source waystone ID (when `kind == .Waystone`).
+    pub waystone_id: WaystoneId
+}
+
+/// One recorded player notice (for diagnostics/tests while `FW-GAP-06` `player_message` is pending).
+@derive(Eq)
+pub struct NoticeRecord {
+    /// Target player entity ID.
+    pub player_id: u32
+    /// True for actionbar/overlay message, false for chat system message.
+    pub overlay: bool
+    /// Message text.
+    pub text: str
+}
+
+/// Complete runtime state of `fwaystones` (always heap-allocated behind `std.Box<LiveState>`).
+pub struct LiveState {
+    /// Active validated configuration.
+    pub cfg: FwConfig
+    /// Server-authoritative waystone and player store.
+    pub store: WaystoneStore
+    /// Blood-range `MCP1` component intern table (persisted under `SAVE_KEY_META`).
+    pub meta: component.ComponentInternTable
+    /// Client-mirrored waystone list (populated via `S2cPacket.SyncWaystones` or local singleplayer).
+    pub client_waystones: Vec<WaystoneRecord>
+    /// Client-mirrored local player data.
+    pub client_player: PlayerWaystoneData
+    /// True once the client has received at least one `SyncWaystones` packet from a remote server.
+    pub client_has_remote_sync: bool
+    /// Session-only client UI state (never persisted).
+    pub ui: ClientUiState
+    /// Session-only server-side open screen sessions.
+    pub sessions: Vec<OpenSession>
+    /// Session-only C2S rate-limit buckets.
+    pub rate_limits: Vec<RateBucket>
+    /// Cached GPU handles for the floating Abyss Watcher BER.
+    pub render: WatcherRenderCache
+    /// Deterministic PRNG state seeded from `Core.rng_seed()`.
+    pub rng: u64
+    /// True when `store` or `meta` has unsaved changes.
+    pub dirty: bool
+    /// Last server-emitted notice (for unit tests and diagnostics).
+    pub last_notice: NoticeRecord
+    /// Total count of `VoidRevive` S2C events received on this client.
+    pub void_revive_count: u32
+    /// Last teleport denial reason (for unit tests and diagnostics).
+    pub last_deny: Option<TeleportDeny>
+}
+
+/// Creates a fresh default `LiveState`.
+pub fn LiveState.new() -> LiveState {
+    LiveState {
+        cfg: FwConfig.defaults()
+        store: WaystoneStore.new()
+        meta: component.ComponentInternTable.new_blood_range()
+        client_waystones: Vec.new<WaystoneRecord>()
+        client_player: PlayerWaystoneData.new(uuid_nil())
+        client_has_remote_sync: false
+        ui: ClientUiState.new()
+        sessions: Vec.new<OpenSession>()
+        rate_limits: Vec.new<RateBucket>()
+        render: WatcherRenderCache.new()
+        rng: 0x6D61_7272_6F77_4657u64
+        dirty: false
+        last_notice: NoticeRecord { player_id: 0u32, overlay: false, text: "" }
+        void_revive_count: 0u32
+        last_deny: .None
+    }
+}
+
+priv const C2S_RATE_WINDOW_TICKS: u64 = 20u64
+priv const C2S_RATE_MAX_PKTS: u16 = 16u16
+priv const MAX_RATE_BUCKETS: u64 = 512u64
+priv const MAX_OPEN_SESSIONS: u64 = 512u64
+priv const NET_RECV_PER_HOOK: u64 = 32u64
+priv const SLOT_NONE: u16 = 0xFFFFu16
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<LiveState>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<LiveState>>(|| std.Box.new<LiveState>(LiveState.new()))
+}
+
+priv fn release_state(move lease: marrow.StateLease<std.Box<LiveState>>) {
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+// ---------------------------------------------------------------------------
+// World / player query helpers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_dim_name(dim: i32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.dimension_name(dim, mut buf)
+    if n > 0i64 && n <= 256i64 {
+        let s: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if s is .Some(val) && !val.is_empty() {
+            return val
+        }
+    }
+    fallback_dimension_name(dim)
+}
+
+priv fn resolve_player_uuid(player_id: u32) -> Uuid128 needs { marrow.WorldRead } {
+    if player_id == 0u32 {
+        return uuid_nil()
+    }
+    match marrow.WorldRead.player_uuid(player_id) {
+        .Some((hi, lo)) => {
+            if hi != 0u64 || lo != 0u64 {
+                Uuid128 { hi, lo }
+            } else {
+                uuid_nil()
+            }
+        },
+        .None => uuid_nil(),
+    }
+}
+
+priv fn resolve_player_name(player_id: u32) -> str needs { marrow.WorldRead } {
+    let n: str = marrow.WorldRead.player_name(player_id)
+    if !n.is_empty() {
+        return n
+    }
+    "Player${player_id}"
+}
+
+priv fn is_singleplayer_world() -> bool needs { marrow.WorldRead } {
+    let id: marrow.WorldIdentity = marrow.WorldRead.world_identity()
+    id.source == marrow.WORLD_SOURCE_LOCAL
+}
+
+priv fn is_player_alive_and_mode(player_id: u32) -> (bool, bool, bool, marrow.PlayerVitals) needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_vitals(player_id) {
+        .Some(v) => {
+            let dead_flag: bool = (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+            let alive: bool = !dead_flag && std.f32.is_finite(v.health) && v.health > 0.0f32
+            let creative: bool = v.game_mode == marrow.GAME_MODE_CREATIVE
+            let free_mode: bool = creative || v.game_mode == marrow.GAME_MODE_SPECTATOR
+            (alive, creative, free_mode, v)
+        },
+        .None => (false, false, false, marrow.player_vitals_empty()),
+    }
+}
+
+// Returns `0` until `FW-GAP-07` exposes `WorldRead.player_perm_level(player_id)`.
+// Fails closed so non-owners can never spoof OP privileges outside `on_command_exec`.
+@budget(max_heap_allocs: 0)
+priv fn query_player_perm_level(_player_id: u32) -> u8 {
+    0u8
+}
+
+priv fn read_block_state_name(state_id: u32) -> str needs { marrow.WorldRead } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return ""
+    }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state_id, mut buf)
+    if n <= 0i64 || n > 256i64 {
+        return ""
+    }
+    try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn is_water_at(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let st: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+    if st == 0u32 || st == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    let states: [u32; 1] = [st]
+    let facts: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts(states, mut facts) < 1u32 {
+        return false
+    }
+    (facts[0u64].flags & marrow.BLOCK_FLUID_WATER) != 0u32
+}
+
+priv fn resolve_variant_from_event(ev: marrow.EventContext) -> Option<WaystoneVariant> needs { marrow.WorldRead } {
+    if variant_from_hash(ev.block_hash) is .Some(v) {
+        return .Some(v)
+    }
+    let nm: str = read_block_state_name(ev.block_state_id)
+    if !nm.is_empty() {
+        if variant_from_state_name(nm) is .Some(v2) {
+            return .Some(v2)
+        }
+    }
+    let world_st: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+    let wnm: str = read_block_state_name(world_st)
+    variant_from_state_name(wnm)
+}
+
+/// Writes the canonical blockstate for `w`'s lower (and, when host supports `half=upper`, upper) half.
+priv fn sync_waystone_blockstates(w: WaystoneRecord, place_upper: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let active: bool = waystone_is_active(w)
+    let low_full: str = format_waystone_state_name(w.variant, w.facing, false, active, w.mossy, w.generated, w.waterlogged_lower)
+    if marrow.WorldRead.block_state_id(low_full) is .Some(lid) {
+        marrow.WorldWrite.set_block(w.dim, w.x, w.y, w.z, lid)
+        if place_upper {
+            let hi_full: str = format_waystone_state_name(w.variant, w.facing, true, active, w.mossy, w.generated, w.waterlogged_upper)
+            if marrow.WorldRead.block_state_id(hi_full) is .Some(uid) {
+                marrow.WorldWrite.set_block(w.dim, w.x, w.y + 1i32, w.z, uid)
+            }
+        }
+        return
+    }
+    // Before FW-GAP-02 wires `TBL_STATE_PROP`/`MBSP` on `MarrowBlock`, only the 3 built-in
+    // properties (`active`, `facing`, `waterlogged`) exist on the host; sync the lower block's
+    // active/facing/waterlogged state and do NOT place a bogus duplicate lower-half at `y + 1`.
+    let low_base: str = format_waystone_base_state_name(w.variant, w.facing, active, w.waterlogged_lower)
+    if marrow.WorldRead.block_state_id(low_base) is .Some(bid) {
+        marrow.WorldWrite.set_block(w.dim, w.x, w.y, w.z, bid)
+    }
+}
+
+priv fn is_waystone_block_present(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let st: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+    if st == 0u32 {
+        return false
+    }
+    let nm: str = read_block_state_name(st)
+    if nm.is_empty() {
+        return true
+    }
+    variant_from_state_name(nm).is_some()
+}
+
+/// Checks if a waystone's lower block is still present in a loaded chunk; removes it if gone.
+priv fn remove_if_invalid(mut st: LiveState, id: WaystoneId) -> bool needs { marrow.WorldRead, marrow.Save, marrow.Net } {
+    let .Some(idx) = store_find_by_id(st.store, id) else {
+        return true
+    }
+    let dim: i32 = st.store.waystones[idx].dim
+    let x: i32 = st.store.waystones[idx].x
+    let y: i32 = st.store.waystones[idx].y
+    let z: i32 = st.store.waystones[idx].z
+    if marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) && !is_waystone_block_present(dim, x, y, z) {
+        let _: Option<WaystoneRecord> = store_remove_waystone(mut st.store, id)
+        mark_dirty(mut st)
+        broadcast_waystones(mut st)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Inventory & `MCP1` component helpers
+// ---------------------------------------------------------------------------
+
+priv fn hand_slot_index(player_id: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
+    if hand == 1u8 {
+        return PLAYER_OFFHAND_SLOT
+    }
+    let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    if sel <= marrow.PLAYER_MAX_HOTBAR_SLOT { sel.to_u16() } else { 0u16 }
+}
+
+priv fn find_held_item_slot(player_id: u32, full_hash: u64) -> u16 needs { marrow.WorldRead } {
+    let main_s: u16 = hand_slot_index(player_id, 0u8)
+    let main_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, main_s)
+    if stack_matches_item(main_sh, full_hash) && main_sh.amount >= 1i64 {
+        return main_s
+    }
+    let off_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, PLAYER_OFFHAND_SLOT)
+    if stack_matches_item(off_sh, full_hash) && off_sh.amount >= 1i64 {
+        return PLAYER_OFFHAND_SLOT
+    }
+    SLOT_NONE
+}
+
+priv fn count_player_item(player_id: u32, full_hash: u64) -> i64 needs { marrow.WorldRead } {
+    if full_hash == 0u64 {
+        return 0i64
+    }
+    let total: i64 = 0i64
+    let s: u16 = 0u16
+    while s < PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if stack_matches_item(sh, full_hash) && sh.amount > 0i64 {
+            total = resource.sat_add_i64(total, sh.amount)
+        }
+        s += 1u16
+    }
+    total
+}
+
+/// Atomically removes `amount` of `full_hash` from `player_id`'s inventory, recording
+/// modified `(slot, prev_stack)` entries for rollback if a later step fails.
+priv fn remove_player_item_atomic(
+    player_id: u32,
+    full_hash: u64,
+    amount: i32,
+    mut undo: Vec<(u16, marrow.StackHandle)>,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    undo.clear()
+    if amount <= 0i32 {
+        return true
+    }
+    if full_hash == 0u64 || count_player_item(player_id, full_hash) < amount.to_i64() {
+        return false
+    }
+    let rem: i64 = amount.to_i64()
+    let s: u16 = 0u16
+    while s < PLAYER_INV_SLOTS && rem > 0i64 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if stack_matches_item(sh, full_hash) && sh.amount > 0i64 {
+            let take: i64 = if sh.amount < rem { sh.amount } else { rem }
+            let left: i64 = sh.amount - take
+            let next: marrow.StackHandle = if left <= 0i64 {
+                marrow.stack_handle_empty()
+            } else {
+                marrow.StackHandle { key: sh.key, amount: left, aux_val: sh.aux_val }
+            }
+            if !marrow.WorldWrite.set_player_slot(player_id, s, next) {
+                rollback_slots(player_id, undo.view_of())
+                undo.clear()
+                return false
+            }
+            undo.push((s, sh))
+            rem -= take
+        }
+        s += 1u16
+    }
+    if rem > 0i64 {
+        rollback_slots(player_id, undo.view_of())
+        undo.clear()
+        return false
+    }
+    true
+}
+
+priv fn rollback_slots(player_id: u32, undo: [(u16, marrow.StackHandle)]) needs { marrow.WorldWrite } {
+    let i: u64 = undo.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (slot, prev): (u16, marrow.StackHandle) = undo[i]
+        let _: bool = marrow.WorldWrite.set_player_slot(player_id, slot, prev)
+    }
+}
+
+priv fn shrink_slot_one(player_id: u32, slot: u16) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if slot >= PLAYER_INV_SLOTS {
+        return false
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
+        return false
+    }
+    let next: marrow.StackHandle = if sh.amount == 1i64 {
+        marrow.stack_handle_empty()
+    } else {
+        marrow.StackHandle { key: sh.key, amount: sh.amount - 1i64, aux_val: sh.aux_val }
+    }
+    marrow.WorldWrite.set_player_slot(player_id, slot, next)
+}
+
+priv fn intern_and_publish_patch(mut st: LiveState, patch: component.ComponentPatch) -> Option<u32> needs { marrow.WorldWrite, marrow.Save } {
+    let .Some(mid) = component.ComponentInternTable.intern_patch(mut st.meta, patch) else {
+        return .None
+    }
+    if mid == 0u32 {
+        return .Some(0u32)
+    }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(st.meta, mid) else {
+        return .None
+    }
+    if raw.is_empty() || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return .None
+    }
+    if !marrow.WorldWrite.component_intern(mid, raw) {
+        return .None
+    }
+    mark_dirty(mut st)
+    .Some(mid)
+}
+
+priv fn republish_all_meta(st: LiveState) needs { marrow.WorldWrite } {
+    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(st.meta)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        if mid >= component.BLOOD_META_ID_MIN && mid <= component.BLOOD_META_ID_MAX {
+            if component.ComponentInternTable.lookup_by_id(st.meta, mid) is .Some(raw) {
+                if !raw.is_empty() && raw.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+                    let _: bool = marrow.WorldWrite.component_intern(mid, raw)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn drop_item_at(dim: i32, x: f64, y: f64, z: f64, full_hash: u64, meta_id: u32, amount: i64) needs { marrow.WorldWrite } {
+    if full_hash == 0u64 || amount <= 0i64 {
+        return
+    }
+    let rem: i64 = amount
+    while rem > 0i64 {
+        let chunk: i64 = if rem > 64i64 { 64i64 } else { rem }
+        let rs: resource.ResourceStack = make_drop_stack(full_hash, meta_id, chunk)
+        let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, marrow.Vec3d { x, y, z }, rs)
+        rem -= chunk
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sounds, notices, sessions, and sync helpers
+// ---------------------------------------------------------------------------
+
+priv fn play_world_sound(id: str, dim: i32, x: f64, y: f64, z: f64) needs { marrow.WorldWrite } {
+    marrow.WorldWrite.play_sound(sound_hash(id), 0u64, dim, marrow.Vec3d { x, y, z }, 1.0f32, 1.0f32, 0u16)
+}
+
+priv fn notify_player(mut st: LiveState, player_id: u32, overlay: bool, text: str) needs { marrow.Core, marrow.Net } {
+    st.last_notice = NoticeRecord { player_id, overlay, text: text.clone() }
+    // Note: vanilla `ServerPlayer.sendSystemMessage` / `sendOverlayMessage` awaits FW-GAP-06
+    // (`WorldWrite.player_message`). We intentionally do NOT abuse `Admin.broadcast` (which
+    // requires `CAP_HOST` and leaks private messages to every player).
+    marrow.Core.log(.Info, "[fwaystones] -> p${player_id}: ${text}")
+    if player_id != 0u32 {
+        send_s2c(player_id, .Notify { overlay, text: text.clone() })
+    }
+    if st.ui.screen != .None {
+        st.ui.status_text = text.clone()
+        st.ui.status_ticks = 80u16
+    }
+}
+
+priv fn mark_dirty(mut st: LiveState) needs { marrow.Save } {
+    st.dirty = true
+    marrow.Save.mark_dirty()
+}
+
+priv fn send_c2s(pkt: C2sPacket) needs { marrow.Net } {
+    let raw: Vec<u8> = encode_c2s(pkt)
+    let _: bool = marrow.Net.send_server(marrow.channel_hash(NET_CHANNEL_C2S), raw.view_of())
+}
+
+priv fn send_s2c(player_id: u32, pkt: S2cPacket) needs { marrow.Net } {
+    if player_id == 0u32 {
+        return
+    }
+    if encode_s2c(pkt) is .Some(raw) {
+        let _: bool = marrow.Net.send_player(player_id, marrow.channel_hash(NET_CHANNEL_S2C), raw.view_of())
+    }
+}
+
+priv fn send_waystones_to(st: LiveState, player_id: u32) needs { marrow.Net } {
+    let copy: Vec<WaystoneRecord> = Vec.with_capacity<WaystoneRecord>(st.store.waystones.len())
+    let i: u64 = 0u64
+    while i < st.store.waystones.len() {
+        copy.push(clone_waystone(st.store.waystones[i]))
+        i += 1u64
+    }
+    send_s2c(player_id, .SyncWaystones { waystones: move copy })
+}
+
+priv fn broadcast_waystones(mut st: LiveState) needs { marrow.WorldRead, marrow.Net } {
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 128u64 {
+        send_waystones_to(st, pids[i])
+        i += 1u64
+    }
+    // Keep integrated-singleplayer client mirror fresh even if S2C loopback is deferred.
+    if !st.client_has_remote_sync {
+        st.client_waystones.clear()
+        let k: u64 = 0u64
+        while k < st.store.waystones.len() {
+            st.client_waystones.push(clone_waystone(st.store.waystones[k]))
+            k += 1u64
+        }
+    }
+}
+
+priv fn send_player_sync(mut st: LiveState, player_id: u32, uuid: Uuid128) needs { marrow.Net } {
+    let data: PlayerWaystoneData = if store_find_player(st.store, uuid) is .Some(pi) {
+        clone_player_data(st.store.players[pi])
+    } else {
+        PlayerWaystoneData.new(uuid)
+    }
+    if !st.client_has_remote_sync {
+        st.client_player = clone_player_data(data)
+    }
+    send_s2c(player_id, .SyncPlayer { data: move data })
+}
+
+priv fn send_config_sync(st: LiveState, player_id: u32) needs { marrow.Net } {
+    send_s2c(player_id, .SyncConfig {
+        cost_type: st.cfg.teleportation_cost.cost_type
+        cost_item: st.cfg.teleportation_cost.cost_item.clone()
+        base_cost: st.cfg.teleportation_cost.base_cost
+        cost_per_block: st.cfg.teleportation_cost.cost_per_block_distance
+        cost_mult_dim: st.cfg.teleportation_cost.cost_multiplier_between_dimensions
+        global_perm: st.cfg.global_mode_toggle_permission_levels
+    })
+}
+
+priv fn set_session(mut st: LiveState, player_id: u32, kind: ScreenKind, wid: WaystoneId) {
+    let i: u64 = 0u64
+    while i < st.sessions.len() {
+        if st.sessions[i].player_id == player_id {
+            if kind == .None {
+                let last: u64 = st.sessions.len() - 1u64
+                if i != last {
+                    st.sessions[i] = st.sessions[last]
+                }
+                let _: Option<OpenSession> = try { .Some(st.sessions.pop()?) } catch { NotFound { .. } => .None }
+            } else {
+                st.sessions[i].kind = kind
+                st.sessions[i].waystone_id = wid
+            }
+            return
+        }
+        i += 1u64
+    }
+    if kind != .None && st.sessions.len() < MAX_OPEN_SESSIONS {
+        st.sessions.push(OpenSession { player_id, kind, waystone_id: wid })
+    }
+}
+
+priv fn apply_client_open_screen(
+    mut st: LiveState,
+    kind: ScreenKind,
+    wid: WaystoneId,
+    can_edit: bool,
+    can_toggle_global: bool,
+) {
+    if kind == .None {
+        ui_clear_screen(mut st.ui)
+        return
+    }
+    // Idempotent if already open on the exact same screen/waystone (avoids wiping typed text on loopback).
+    if st.ui.screen == kind && waystone_id_eq(st.ui.current_id, wid) {
+        st.ui.can_edit = can_edit
+        st.ui.can_toggle_global = can_toggle_global
+        return
+    }
+    ui_clear_screen(mut st.ui)
+    st.ui.screen = kind
+    st.ui.page = .Waystones
+    st.ui.current_id = wid
+    st.ui.can_edit = can_edit
+    st.ui.can_toggle_global = can_toggle_global
+    st.ui.open_grace_ticks = 20u8
+    st.ui.want_focus_field = st.client_player.prefs.autofocus_fields
+}
+
+priv fn open_screen_for_player(
+    mut st: LiveState,
+    player_id: u32,
+    uuid: Uuid128,
+    kind: ScreenKind,
+    wid: WaystoneId,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    can_edit: bool,
+    can_toggle_glb: bool,
+) needs { marrow.WorldWrite, marrow.Net } {
+    let sid: u16 = match kind {
+        .Waystone => SCREEN_ID_WAYSTONE,
+        .PocketWormhole => SCREEN_ID_POCKET_WORMHOLE,
+        .AbyssWatcher => SCREEN_ID_ABYSS_WATCHER,
+        .None => return,
+    }
+    set_session(mut st, player_id, kind, wid)
+    send_config_sync(st, player_id)
+    send_waystones_to(st, player_id)
+    send_player_sync(mut st, player_id, uuid)
+    send_s2c(player_id, .OpenScreen { kind, waystone_id: wid, can_edit, can_toggle_global: can_toggle_glb })
+    let _: bool = marrow.WorldWrite.open_screen(player_id, sid, dim, x, y, z)
+    if !st.client_has_remote_sync {
+        st.client_waystones.clear()
+        let i: u64 = 0u64
+        while i < st.store.waystones.len() {
+            st.client_waystones.push(clone_waystone(st.store.waystones[i]))
+            i += 1u64
+        }
+        apply_client_open_screen(mut st, kind, wid, can_edit, can_toggle_glb)
+    }
+}
+
+priv fn close_screen_for_player(mut st: LiveState, player_id: u32) needs { marrow.WorldWrite, marrow.Net } {
+    set_session(mut st, player_id, .None, waystone_id_zero())
+    let _: bool = marrow.WorldWrite.close_screen(player_id)
+    send_s2c(player_id, .CloseScreen)
+    if !st.client_has_remote_sync {
+        ui_clear_screen(mut st.ui)
+    }
+}
+
+priv fn check_rate_limit(mut st: LiveState, player_id: u32, tick: u64) -> bool {
+    let i: u64 = 0u64
+    while i < st.rate_limits.len() {
+        if st.rate_limits[i].player_id == player_id {
+            if tick < st.rate_limits[i].window_tick || tick - st.rate_limits[i].window_tick >= C2S_RATE_WINDOW_TICKS {
+                st.rate_limits[i].window_tick = tick
+                st.rate_limits[i].count = 1u16
+                return true
+            }
+            if st.rate_limits[i].count >= C2S_RATE_MAX_PKTS {
+                return false
+            }
+            st.rate_limits[i].count += 1u16
+            return true
+        }
+        i += 1u64
+    }
+    if st.rate_limits.len() >= MAX_RATE_BUCKETS {
+        st.rate_limits[0u64] = RateBucket { player_id, window_tick: tick, count: 1u16 }
+        return true
+    }
+    st.rate_limits.push(RateBucket { player_id, window_tick: tick, count: 1u16 })
+    true
+}
+
+priv fn set_waystone_owner(
+    mut st: LiveState,
+    idx: u64,
+    new_owner: Uuid128,
+    new_name: str,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if idx >= st.store.waystones.len() {
+        return
+    }
+    let was_owned: bool = !uuid_is_nil(st.store.waystones[idx].owner)
+    let now_owned: bool = !uuid_is_nil(new_owner)
+    let dim: i32 = st.store.waystones[idx].dim
+    let wx: f64 = st.store.waystones[idx].x.to_f64() + 0.5f64
+    let wy: f64 = st.store.waystones[idx].y.to_f64() + 0.5f64
+    let wz: f64 = st.store.waystones[idx].z.to_f64() + 0.5f64
+    if !now_owned {
+        if was_owned {
+            play_world_sound(SND_AMETHYST_BREAK, dim, wx, wy, wz)
+            play_world_sound(SND_ENDER_EYE_DEATH, dim, wx, wy, wz)
+        }
+        st.store.waystones[idx].owner = uuid_nil()
+        st.store.waystones[idx].owner_name = ""
+    } else {
+        if !was_owned {
+            play_world_sound(SND_BEACON_POWER_SELECT, dim, wx, wy, wz)
+            play_world_sound(SND_AMETHYST_HIT, dim, wx, wy, wz)
+        }
+        st.store.waystones[idx].owner = new_owner
+        st.store.waystones[idx].owner_name = new_name.clone()
+    }
+    let snap: WaystoneRecord = clone_waystone(st.store.waystones[idx])
+    sync_waystone_blockstates(snap, true)
+    mark_dirty(mut st)
+}
+
+// ---------------------------------------------------------------------------
+// Server-authoritative teleport execution & Void Totem helper
+// ---------------------------------------------------------------------------
+
+/// Executes an atomic, server-authoritative teleport of `player_id` to `target_id`.
+pub fn execute_teleport(
+    mut st: LiveState,
+    player_id: u32,
+    target_id: WaystoneId,
+    source: TeleportSource,
+    source_id: WaystoneId,
+    take_cost: bool,
+    require_discovered: bool,
+) -> Result<(), TeleportDeny> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let uuid: Uuid128 = resolve_player_uuid(player_id)
+    if uuid_is_nil(uuid) {
+        st.last_deny = .Some(.PlayerDead)
+        return .Err(.PlayerDead)
+    }
+    let (alive, creative, free_mode, vitals): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(player_id)
+    if !alive && source != .VoidTotem {
+        st.last_deny = .Some(.PlayerDead)
+        return .Err(.PlayerDead)
+    }
+    if remove_if_invalid(mut st, target_id) {
+        st.last_deny = .Some(.InvalidWaystone)
+        notify_player(mut st, player_id, true, deny_message(.InvalidWaystone))
+        return .Err(.InvalidWaystone)
+    }
+    let .Some(ti) = store_find_by_id(st.store, target_id) else {
+        st.last_deny = .Some(.InvalidWaystone)
+        notify_player(mut st, player_id, true, deny_message(.InvalidWaystone))
+        return .Err(.InvalidWaystone)
+    }
+    let dest: WaystoneRecord = clone_waystone(st.store.waystones[ti])
+
+    let pdim: i32 = marrow.WorldRead.player_dim(player_id)
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    let pdim_name: str = resolve_dim_name(pdim)
+
+    // Verify source authorization (prevents spoofed remote teleports).
+    let abyss_slot: u16 = SLOT_NONE
+    match source {
+        .Waystone => {
+            if waystone_id_eq(source_id, target_id) || remove_if_invalid(mut st, source_id) {
+                st.last_deny = .Some(.InvalidSource)
+                return .Err(.InvalidSource)
+            }
+            let .Some(si) = store_find_by_id(st.store, source_id) else {
+                st.last_deny = .Some(.InvalidSource)
+                return .Err(.InvalidSource)
+            }
+            if !can_access_waystone(st.store.waystones[si], pdim, ppos) {
+                st.last_deny = .Some(.InvalidSource)
+                notify_player(mut st, player_id, true, deny_message(.InvalidSource))
+                return .Err(.InvalidSource)
+            }
+        },
+        .PocketWormhole => {
+            if find_held_item_slot(player_id, item_hash(.PocketWormhole)) == SLOT_NONE {
+                st.last_deny = .Some(.InvalidSource)
+                notify_player(mut st, player_id, true, deny_message(.InvalidSource))
+                return .Err(.InvalidSource)
+            }
+        },
+        .AbyssWatcher => {
+            abyss_slot = find_held_item_slot(player_id, item_hash(.AbyssWatcher))
+            if abyss_slot == SLOT_NONE {
+                st.last_deny = .Some(.InvalidSource)
+                notify_player(mut st, player_id, true, deny_message(.InvalidSource))
+                return .Err(.InvalidSource)
+            }
+        },
+        .LocalVoid => {},
+        .VoidTotem => {},
+    }
+
+    let .Some(pi) = store_ensure_player(mut st.store, uuid) else {
+        st.last_deny = .Some(.TeleportFailed)
+        return .Err(.TeleportFailed)
+    }
+    if require_discovered && !dest.is_global && !player_has_discovered(st.store.players[pi], target_id) {
+        st.last_deny = .Some(.Undiscovered)
+        notify_player(mut st, player_id, true, deny_message(.Undiscovered))
+        return .Err(.Undiscovered)
+    }
+
+    let (xp_lvl, xp_prog, xp_tot_before): (i32, f32, i32) = marrow.WorldRead.player_xp(player_id)
+    let cost_item_id: str = normalize_item_id(st.cfg.teleportation_cost.cost_item)
+    let cost_item_h: u64 = if st.cfg.teleportation_cost.cost_type == .Item && !cost_item_id.is_empty() {
+        content.id_hash_full(cost_item_id)
+    } else {
+        0u64
+    }
+    let item_cnt: i64 = if cost_item_h != 0u64 { count_player_item(player_id, cost_item_h) } else { 0i64 }
+    let cd_now: i32 = st.store.players[pi].teleport_cooldown
+
+    let snap: PlayerEconomySnapshot = PlayerEconomySnapshot {
+        alive
+        free_mode
+        health: vitals.health
+        absorption: vitals.absorption
+        food: vitals.food
+        saturation: vitals.saturation
+        exhaustion: 0.0f32
+        xp_level: xp_lvl
+        xp_progress: xp_prog
+        cost_item_count: item_cnt
+        cooldown_ticks: cd_now
+    }
+
+    let check: TeleportCheck = evaluate_teleport_cost(st.cfg, snap, ppos, pdim_name, dest, source, take_cost)
+    let cost: i32 = match check {
+        .Allowed { cost } => cost,
+        .Denied { reason } => {
+            st.last_deny = .Some(reason)
+            if reason == .Cooldown {
+                let secs: str = format_cooldown_seconds(cd_now)
+                notify_player(mut st, player_id, false, "You must rest for ${secs} more seconds")
+            } else {
+                notify_player(mut st, player_id, true, deny_message(reason))
+            }
+            return .Err(reason)
+        },
+    }
+
+    // Verify safe landing BEFORE deducting any cost!
+    let .Some(spot) = find_safe_landing(dest, true) else {
+        st.last_deny = .Some(.UnsafeLanding)
+        notify_player(mut st, player_id, true, deny_message(.UnsafeLanding))
+        return .Err(.UnsafeLanding)
+    }
+
+    // Atomic check-then-deduct (fails closed if the host cannot apply the deduction).
+    let item_undo: Vec<(u16, marrow.StackHandle)> = Vec.new<(u16, marrow.StackHandle)>()
+    let xp_deducted: i32 = 0i32
+    let ct: CostType = st.cfg.teleportation_cost.cost_type
+    if cost > 0i32 {
+        match ct {
+            .None => {},
+            .Hunger => {
+                // Blocked on FW-GAP-04 (`WorldWrite.player_add_exhaustion`). Fail closed.
+                st.last_deny = .Some(.CostDeductionUnavailable)
+                notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
+                return .Err(.CostDeductionUnavailable)
+            },
+            .Experience => {
+                let new_tot: i32 = marrow.WorldWrite.player_add_xp(player_id, -cost)
+                let (al, ap, at): (i32, f32, i32) = marrow.WorldRead.player_xp(player_id)
+                let changed: bool = at < xp_tot_before || al < xp_lvl || ap < xp_prog
+                let _nt: i32 = new_tot
+                if !changed {
+                    // Live `snap-f2ab81b0` `player_add_xp` is a no-op (FW-GAP-01): fail closed!
+                    st.last_deny = .Some(.CostDeductionUnavailable)
+                    notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
+                    return .Err(.CostDeductionUnavailable)
+                }
+                xp_deducted = cost
+            },
+            .Level => {
+                let .Some(pts) = xp_points_for_level_deduction(xp_lvl, xp_prog, cost) else {
+                    st.last_deny = .Some(.InsufficientLevel)
+                    return .Err(.InsufficientLevel)
+                }
+                if pts > 0i32 {
+                    let _new_tot: i32 = marrow.WorldWrite.player_add_xp(player_id, -pts)
+                    let (al, _ap, at): (i32, f32, i32) = marrow.WorldRead.player_xp(player_id)
+                    if al >= xp_lvl && at >= xp_tot_before {
+                        // Live `snap-f2ab81b0` `player_add_xp` is a no-op (FW-GAP-01): fail closed!
+                        st.last_deny = .Some(.CostDeductionUnavailable)
+                        notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
+                        return .Err(.CostDeductionUnavailable)
+                    }
+                    xp_deducted = pts
+                }
+            },
+            .Item => {
+                if !remove_player_item_atomic(player_id, cost_item_h, cost, mut item_undo) {
+                    st.last_deny = .Some(.InsufficientItem)
+                    notify_player(mut st, player_id, true, deny_message(.InsufficientItem))
+                    return .Err(.InsufficientItem)
+                }
+            },
+            .Health => {
+                // Applied right after checking teleport acceptance below if we want rollback safety;
+                // verify live entity handle exists via `apply_damage` and fail closed if cancelled.
+                let dmg_ev: marrow.DamageEvent = marrow.WorldWrite.apply_damage(
+                    live_player_entity_id(player_id),
+                    content.id_hash_full(DMG_MAGIC),
+                    cost.to_f32(),
+                    ai.ENTITY_NULL,
+                )
+                if dmg_ev.cancelled {
+                    st.last_deny = .Some(.CostDeductionUnavailable)
+                    notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
+                    return .Err(.CostDeductionUnavailable)
+                }
+            },
+        }
+    }
+
+    // Dismount any ridden vehicle before teleporting (matches upstream `player.unRide()`).
+    if !ai.EntityId.is_null(vitals.vehicle) {
+        let _: bool = marrow.WorldWrite.entity_dismount(live_player_entity_id(player_id))
+    }
+
+    // Execute teleport (with rollback of items/XP on failure).
+    if !marrow.WorldWrite.player_teleport(player_id, dest.dim, spot.pos, spot.yaw, 0.0f32) {
+        if !item_undo.is_empty() {
+            rollback_slots(player_id, item_undo.view_of())
+        }
+        if xp_deducted > 0i32 {
+            let _: i32 = marrow.WorldWrite.player_add_xp(player_id, xp_deducted)
+        }
+        st.last_deny = .Some(.TeleportFailed)
+        notify_player(mut st, player_id, true, deny_message(.TeleportFailed))
+        return .Err(.TeleportFailed)
+    }
+
+    // Credit item payment into destination waystone's redeemable storage.
+    if cost > 0i32 && ct == .Item && cost_item_h != 0u64 {
+        if store_find_by_id(st.store, target_id) is .Some(di) {
+            let _: bool = waystone_add_payment(mut st.store.waystones[di], cost_item_h, cost.to_u32())
+            mark_dirty(mut st)
+        }
+    }
+
+    // Apply source cooldown (only when > 0, matching upstream `setTeleportCooldown`).
+    let new_cd: i32 = cooldown_for_source(st.cfg.teleportation_cooldown, source)
+    if new_cd > 0i32 {
+        if store_find_player(st.store, uuid) is .Some(pi2) {
+            st.store.players[pi2].teleport_cooldown = new_cd
+            mark_dirty(mut st)
+        }
+    }
+
+    // Consume 1 Abyss Watcher in Survival (0 in Creative) and play glass-break sound.
+    if source == .AbyssWatcher && !creative && abyss_slot != SLOT_NONE {
+        if shrink_slot_one(player_id, abyss_slot) {
+            play_world_sound(SND_GLASS_BREAK, dest.dim, spot.pos.x, spot.pos.y, spot.pos.z)
+        }
+    }
+
+    // Departure and arrival teleport sounds (matches upstream 6-block / cross-dim check).
+    play_world_sound(SND_ENDERMAN_TELEPORT, pdim, ppos.x, ppos.y, ppos.z)
+    let dx: f64 = spot.pos.x - ppos.x
+    let dy: f64 = spot.pos.y - ppos.y
+    let dz: f64 = spot.pos.z - ppos.z
+    if pdim != dest.dim || dx * dx + dy * dy + dz * dz >= 36.0f64 {
+        play_world_sound(SND_ENDERMAN_TELEPORT, dest.dim, spot.pos.x, spot.pos.y, spot.pos.z)
+    }
+
+    st.last_deny = .None
+    send_player_sync(mut st, player_id, uuid)
+    .Ok(())
+}
+
+/// Core Void Totem death-protection handler (ready to be invoked from `FW-GAP-05`'s
+/// `LivingEntity.checkTotemDeathProtection` hook; intentionally NOT wired to pre-mitigation
+/// `hurtServer` HEAD so non-lethal/blocked hits never waste a totem).
+/// Returns `true` when death should be prevented (`teleported || !bypasses_invuln`).
+pub fn try_trigger_void_totem(
+    mut st: LiveState,
+    player_id: u32,
+    bypasses_invuln: bool,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let slot: u16 = find_held_item_slot(player_id, item_hash(.VoidTotem))
+    if slot == SLOT_NONE {
+        return false
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    let mid: u32 = stack_meta_id(sh)
+    let bound: Option<WaystoneId> = if mid != 0u32 {
+        match component.ComponentInternTable.lookup_patch(st.meta, mid) {
+            .Some(p) => read_bound_waystone_patch(p),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if !shrink_slot_one(player_id, slot) {
+        return false
+    }
+    // Grant vanilla totem revive effects (Regeneration II 900t, Absorption II 100t, Fire Resistance I 800t).
+    // Note: `setHealth(1.0F)` and `removeAllEffects()` await `FW-GAP-05` opcodes.
+    let eid_bits: u64 = live_player_entity_id(player_id).bits
+    let _: bool = marrow.WorldWrite.player_effect(eid_bits, content.id_hash_full(EFF_REGENERATION), 900i32, 1u8, false, true)
+    let _: bool = marrow.WorldWrite.player_effect(eid_bits, content.id_hash_full(EFF_ABSORPTION), 100i32, 1u8, false, true)
+    let _: bool = marrow.WorldWrite.player_effect(eid_bits, content.id_hash_full(EFF_FIRE_RESISTANCE), 800i32, 0u8, false, true)
+    send_s2c(player_id, .VoidRevive)
+    let pdim: i32 = marrow.WorldRead.player_dim(player_id)
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    play_world_sound(SND_TOTEM_USE, pdim, ppos.x, ppos.y, ppos.z)
+
+    let target: Option<WaystoneId> = match bound {
+        .Some(id) => .Some(id),
+        .None => {
+            let uuid: Uuid128 = resolve_player_uuid(player_id)
+            if store_find_player(st.store, uuid) is .Some(pi) {
+                let dn: u64 = st.store.players[pi].discovered.len()
+                if dn > 0u64 {
+                    let pick: u64 = rng_bound(mut st.rng, dn)
+                    .Some(st.store.players[pi].discovered[pick])
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+    }
+    let teleported: bool = match target {
+        .Some(tid) => execute_teleport(mut st, player_id, tid, .VoidTotem, waystone_id_zero(), false, false) is .Ok(_),
+        .None => false,
+    }
+    teleported || !bypasses_invuln
+}
+
+// ---------------------------------------------------------------------------
+// Save / load helpers
+// ---------------------------------------------------------------------------
+
+priv fn load_blob_checked(key: u64, max_bytes: u64) -> (bool, Option<Vec<u8>>) needs { marrow.Save } {
+    // Returns (was_present, decoded_bytes).
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Save.load_blob(key, mut empty)
+    if total < 0i64 {
+        return (false, .None)
+    }
+    if total == 0i64 || total.to_u64() > max_bytes {
+        return (true, .None)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if got != total {
+        return (true, .None)
+    }
+    (true, .Some(move buf))
+}
+
+priv fn persist_state(mut st: LiveState) needs { marrow.Core, marrow.Save } {
+    let wbytes: Vec<u8> = encode_world_save(st.store)
+    let ok_w: bool = marrow.Save.save_blob(SAVE_KEY_WORLD, wbytes.view_of())
+    let mbytes: Vec<u8> = encode_meta_save(st.meta)
+    let ok_m: bool = marrow.Save.save_blob(SAVE_KEY_META, mbytes.view_of())
+    if ok_w && ok_m {
+        st.dirty = false
+    } else {
+        marrow.Core.log(.Warn, "[fwaystones] failed saving world/meta blob")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle hooks
+// ---------------------------------------------------------------------------
+
+/// One-time mod initialization hook.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let seed: u64 = marrow.Core.rng_seed()
+    if seed != 0u64 {
+        sl[0u64].rng = seed ^ 0x4657_5753_2026_0001u64
+    }
+    sl[0u64].cfg = load_config()
+    ui_clear_screen(mut sl[0u64].ui)
+    release_state(move lease)
+    marrow.Core.log(.Info, "[fwaystones] initialized (unofficial Marrow port of Wraith Waystones)")
+}
+
+/// One-time mod shutdown hook (clears session UI, releases GPU handles, drops state box).
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.Save } {
+    if claim_state() is .Some(lease) {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        if sl[0u64].dirty {
+            persist_state(mut sl[0u64])
+        }
+        ui_clear_screen(mut sl[0u64].ui)
+        sl[0u64].sessions.clear()
+        sl[0u64].rate_limits.clear()
+        watcher_render_destroy(mut sl[0u64].render)
+        release_state(move lease)
+    }
+    marrow.state_drop<std.Box<LiveState>>()
+}
+
+/// Reloads `fwaystones.*` config keys when notified by the host.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].cfg = load_config()
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 128u64 {
+        send_config_sync(sl[0u64], pids[i])
+        i += 1u64
+    }
+    release_state(move lease)
+}
+
+/// Loads persisted waystones, player data, and `MCP1` component table; always clears session-only UI state.
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    // Always clear session-only UI/session state on Loaded, Absent, AND Failed (no ghost screens).
+    ui_clear_screen(mut sl[0u64].ui)
+    sl[0u64].sessions.clear()
+    sl[0u64].rate_limits.clear()
+    sl[0u64].client_waystones.clear()
+    sl[0u64].client_player = PlayerWaystoneData.new(uuid_nil())
+    sl[0u64].client_has_remote_sync = false
+    sl[0u64].last_deny = .None
+    sl[0u64].cfg = load_config()
+
+    let (w_present, w_opt): (bool, Option<Vec<u8>>) = load_blob_checked(SAVE_KEY_WORLD, SAVE_WORLD_MAX_BYTES)
+    if !w_present {
+        sl[0u64].store = WaystoneStore.new()
+    } else if w_opt is .Some(raw) {
+        match decode_world_save(raw.view_of()) {
+            .Some(loaded) => { sl[0u64].store = move loaded },
+            .None => {
+                marrow.Core.log(.Error, "[fwaystones] corrupt world save blob; starting empty (fail-closed)")
+                sl[0u64].store = WaystoneStore.new()
+            },
+        }
+    } else {
+        marrow.Core.log(.Error, "[fwaystones] unreadable world save blob; starting empty")
+        sl[0u64].store = WaystoneStore.new()
+    }
+
+    let (m_present, m_opt): (bool, Option<Vec<u8>>) = load_blob_checked(SAVE_KEY_META, SAVE_META_MAX_BYTES)
+    if !m_present {
+        sl[0u64].meta = component.ComponentInternTable.new_blood_range()
+    } else if m_opt is .Some(mraw) {
+        match decode_meta_save(mraw.view_of()) {
+            .Some(tbl) => {
+                sl[0u64].meta = move tbl
+                republish_all_meta(sl[0u64])
+            },
+            .None => {
+                marrow.Core.log(.Error, "[fwaystones] corrupt meta save blob; resetting meta table")
+                sl[0u64].meta = component.ComponentInternTable.new_blood_range()
+            },
+        }
+    } else {
+        sl[0u64].meta = component.ComponentInternTable.new_blood_range()
+    }
+
+    // Seed local singleplayer mirror from loaded store.
+    let i: u64 = 0u64
+    while i < sl[0u64].store.waystones.len() {
+        sl[0u64].client_waystones.push(clone_waystone(sl[0u64].store.waystones[i]))
+        i += 1u64
+    }
+    sl[0u64].dirty = false
+    release_state(move lease)
+}
+
+/// Saves persisted waystones, player data, and `MCP1` component table.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    persist_state(mut sl[0u64])
+    release_state(move lease)
+}
+
+/// Syncs config, waystones, and player discovery data when a player joins.
+pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
+    if !uuid_is_nil(uuid) {
+        if store_ensure_player(mut sl[0u64].store, uuid) is .Some(pi) {
+            store_prune_player(mut sl[0u64].store, pi)
+        }
+    }
+    send_config_sync(sl[0u64], ev.player_id)
+    send_waystones_to(sl[0u64], ev.player_id)
+    send_player_sync(mut sl[0u64], ev.player_id, uuid)
+    release_state(move lease)
+}
+
+/// Cleans up session-only state when a player leaves.
+pub fn on_player_leave() needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    set_session(mut sl[0u64], ev.player_id, .None, waystone_id_zero())
+    release_state(move lease)
+}
+
+// ---------------------------------------------------------------------------
+// Tick & input hooks
+// ---------------------------------------------------------------------------
+
+/// Server tick: decrements teleport cooldowns and validates open screen reach/held items.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    tick_all_cooldowns(mut sl[0u64].store)
+
+    // Validate `stillValid` on active server-side open sessions.
+    let i: u64 = 0u64
+    while i < sl[0u64].sessions.len() {
+        let sess: OpenSession = sl[0u64].sessions[i]
+        let (alive, _cr, _fm, _v): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(sess.player_id)
+        let valid: bool = if !alive {
+            false
+        } else {
+            match sess.kind {
+                .Waystone => {
+                    if store_find_by_id(sl[0u64].store, sess.waystone_id) is .Some(wi) {
+                        let pdim: i32 = marrow.WorldRead.player_dim(sess.player_id)
+                        let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(sess.player_id)
+                        can_access_waystone(sl[0u64].store.waystones[wi], pdim, ppos)
+                    } else {
+                        false
+                    }
+                },
+                .PocketWormhole => find_held_item_slot(sess.player_id, item_hash(.PocketWormhole)) != SLOT_NONE,
+                .AbyssWatcher => find_held_item_slot(sess.player_id, item_hash(.AbyssWatcher)) != SLOT_NONE,
+                .None => false,
+            }
+        }
+        if !valid {
+            close_screen_for_player(mut sl[0u64], sess.player_id)
+        } else {
+            i += 1u64
+        }
+    }
+    release_state(move lease)
+}
+
+/// Client tick: animates floating Abyss Watcher rotation and tracks host screen close.
+pub fn on_client_tick() needs { marrow.Core, marrow.WorldRead, marrow.Ui, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    if sl[0u64].ui.status_ticks > 0u16 {
+        sl[0u64].ui.status_ticks -= 1u16
+    }
+
+    // Detect external host screen close (e.g. death/disconnect/pause replacement).
+    if sl[0u64].ui.screen != .None {
+        let host_open: bool = marrow.Ui.gui_screen_open()
+        if host_open {
+            sl[0u64].ui.saw_host_screen = true
+        } else if sl[0u64].ui.saw_host_screen {
+            let prefs: PlayerPrefs = sl[0u64].client_player.prefs
+            ui_clear_screen(mut sl[0u64].ui)
+            send_c2s(.SyncPrefs { prefs })
+            send_c2s(.CloseScreen)
+        } else if sl[0u64].ui.open_grace_ticks > 0u8 {
+            sl[0u64].ui.open_grace_ticks -= 1u8
+        }
+    }
+
+    // Advance Abyss Watcher rotation on client-visible waystones (tracks local player within 4.5 blocks).
+    let pdim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let r2: f64 = WAYSTONE_TRACK_RADIUS * WAYSTONE_TRACK_RADIUS
+    let i: u64 = 0u64
+    let n: u64 = sl[0u64].client_waystones.len()
+    while i < n {
+        let near: bool = if sl[0u64].client_waystones[i].dim == pdim {
+            let dx: f64 = ppos.x - (sl[0u64].client_waystones[i].x.to_f64() + 0.5f64)
+            let dy: f64 = ppos.y - (sl[0u64].client_waystones[i].y.to_f64() + 0.5f64)
+            let dz: f64 = ppos.z - (sl[0u64].client_waystones[i].z.to_f64() + 0.5f64)
+            dx * dx + dy * dy + dz * dz <= r2
+        } else {
+            false
+        }
+        tick_waystone_rotation(mut sl[0u64].client_waystones[i], near, ppos.x, ppos.z)
+        i += 1u64
+    }
+    release_state(move lease)
+}
+
+/// Input hook: handles two-step `Escape` (blur focused text field first, close on second) and `E` close when unfocused.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let tick: u64 = marrow.Core.tick()
+    let has_open: bool = sl[0u64].ui.screen != .None
+    if sl[0u64].ui.esc_tap_latched && tick != sl[0u64].ui.esc_tap_tick {
+        sl[0u64].ui.esc_tap_latched = false
+    }
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let prev_esc: bool = sl[0u64].ui.prev_esc_down
+    let esc_rising: bool = esc_down && !prev_esc
+    let esc_tap: bool = false
+    if !esc_down && !prev_esc && (has_open || sl[0u64].ui.esc_tap_latched) {
+        if !marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+            sl[0u64].ui.esc_tap_latched = false
+        } else if has_open && !sl[0u64].ui.esc_tap_latched {
+            esc_tap = true
+        }
+    }
+    sl[0u64].ui.prev_esc_down = esc_down
+    let esc_edge: bool = esc_rising || esc_tap
+    if esc_edge && has_open {
+        sl[0u64].ui.esc_tap_latched = true
+        sl[0u64].ui.esc_tap_tick = tick
+    }
+
+    if sl[0u64].ui.e_tap_latched && tick != sl[0u64].ui.e_tap_tick {
+        sl[0u64].ui.e_tap_latched = false
+    }
+    let e_down: bool = marrow.Input.key_down(marrow.KEY_E)
+    let prev_e: bool = sl[0u64].ui.prev_e_down
+    let e_rising: bool = e_down && !prev_e
+    let e_tap: bool = false
+    if !e_down && !prev_e && (has_open || sl[0u64].ui.e_tap_latched) {
+        if !marrow.Input.key_just_pressed(marrow.KEY_E) {
+            sl[0u64].ui.e_tap_latched = false
+        } else if has_open && !sl[0u64].ui.e_tap_latched {
+            e_tap = true
+        }
+    }
+    sl[0u64].ui.prev_e_down = e_down
+    let e_edge: bool = e_rising || e_tap
+    if e_edge && has_open {
+        sl[0u64].ui.e_tap_latched = true
+        sl[0u64].ui.e_tap_tick = tick
+    }
+
+    if sl[0u64].ui.screen != .None {
+        if esc_edge {
+            if sl[0u64].ui.text_focused {
+                sl[0u64].ui.want_blur_field = true
+                sl[0u64].ui.text_focused = false
+                marrow.Ui.set_focus(0u64)
+            } else {
+                let prefs: PlayerPrefs = sl[0u64].client_player.prefs
+                ui_clear_screen(mut sl[0u64].ui)
+                let _: bool = marrow.Ui.close_local_screen()
+                send_c2s(.SyncPrefs { prefs })
+                send_c2s(.CloseScreen)
+            }
+        } else if e_edge && !sl[0u64].ui.text_focused {
+            let prefs: PlayerPrefs = sl[0u64].client_player.prefs
+            ui_clear_screen(mut sl[0u64].ui)
+            let _: bool = marrow.Ui.close_local_screen()
+            send_c2s(.SyncPrefs { prefs })
+            send_c2s(.CloseScreen)
+        }
+    }
+    release_state(move lease)
+}
+
+// ---------------------------------------------------------------------------
+// Block & item gameplay hooks
+// ---------------------------------------------------------------------------
+
+/// Handles placing any of the 9 waystone variants (restores sneak-broken `MCP1` data and places upper half).
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(variant) = resolve_variant_from_event(ev) else {
+        return
+    }
+    let st_name: str = read_block_state_name(ev.block_state_id)
+    if st_name.contains("half=upper") {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    let facing: Facing = match facing_from_state_name(st_name) {
+        .Some(f) => f,
+        .None => {
+            let wst: str = read_block_state_name(marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z))
+            match facing_from_state_name(wst) {
+                .Some(f2) => f2,
+                .None => match marrow.WorldRead.player_pose(ev.player_id) {
+                    .Some((_p, yaw, _pitch)) => facing_opposite_from_yaw(yaw),
+                    .None => .North,
+                },
+            }
+        },
+    }
+
+    let dim_name: str = resolve_dim_name(ev.dim)
+    let id: WaystoneId = create_waystone_id(dim_name, ev.x, ev.y, ev.z)
+    let wl_low: bool = st_name.contains("waterlogged=true") || is_water_at(ev.dim, ev.x, ev.y, ev.z)
+    let wl_hi: bool = is_water_at(ev.dim, ev.x, ev.y + 1i32, ev.z)
+
+    let name: str = generate_waystone_name(mut sl[0u64].rng)
+    let is_global: bool = false
+    let color: u32 = generate_random_color(mut sl[0u64].rng)
+    let owner: Uuid128 = uuid_nil()
+    let owner_name: str = ""
+    let payments: Vec<PaymentEntry> = Vec.new<PaymentEntry>()
+
+    // Restore sneak-broken waystone data from `ev.meta_id` when present.
+    if ev.meta_id != 0u32 {
+        if component.ComponentInternTable.lookup_patch(sl[0u64].meta, ev.meta_id) is .Some(patch) {
+            if read_waystone_item_patch(patch) is .Some(saved) {
+                name = saved.name
+                is_global = saved.is_global
+                color = saved.color
+                owner = saved.owner
+                owner_name = saved.owner_name
+                payments = saved.payments
+            }
+        }
+    }
+
+    let rec: WaystoneRecord = WaystoneRecord {
+        id
+        name: move name
+        dim: ev.dim
+        dim_name: move dim_name
+        x: ev.x
+        y: ev.y
+        z: ev.z
+        variant
+        facing
+        is_global
+        mossy: false
+        generated: false
+        waterlogged_lower: wl_low
+        waterlogged_upper: wl_hi
+        owner
+        owner_name: move owner_name
+        color
+        payments: move payments
+        looking_rot_r: 0.0f32
+        turning_speed_r: 2.0f32
+        tick_delta: 0u16
+    }
+    let snap: WaystoneRecord = clone_waystone(rec)
+    let _: bool = store_upsert_waystone(mut sl[0u64].store, move rec)
+    sync_waystone_blockstates(snap, true)
+    mark_dirty(mut sl[0u64])
+    broadcast_waystones(mut sl[0u64])
+    release_state(move lease)
+}
+
+/// Handles breaking either half of a waystone: enforces break permissions, removes both halves,
+/// and drops strictly 1 waystone (preserving `MCP1` data on sneak-break) + 1 vine if mossy.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    let .Some((idx, is_upper)) = store_find_at_either_half(sl[0u64].store, ev.dim, ev.x, ev.y, ev.z) else {
+        release_state(move lease)
+        return
+    }
+    let committed: bool = (ev.flags & EV_FLAG_COMMITTED) != 0u32
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    let can_harvest: bool = (ev.flags & EV_FLAG_CAN_HARVEST_PENDING) != 0u32
+
+    if !committed && ev.player_id != 0u32 {
+        let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
+        let perm: u8 = query_player_perm_level(ev.player_id)
+        if !can_break_waystone(sl[0u64].cfg, sl[0u64].store.waystones[idx], uuid, perm) {
+            marrow.Core.cancel_event()
+            release_state(move lease)
+            return
+        }
+    }
+
+    let wid: WaystoneId = sl[0u64].store.waystones[idx].id
+    // Remove record BEFORE clearing the paired half so any nested `EV_BLOCK_BREAK` cannot double-drop.
+    let .Some(removed) = store_remove_waystone(mut sl[0u64].store, wid) else {
+        release_state(move lease)
+        return
+    }
+    marrow.Core.suppress_vanilla_drops()
+
+    let other_y: i32 = if is_upper { removed.y } else { removed.y + 1i32 }
+    if is_waystone_block_present(removed.dim, removed.x, other_y, removed.z) {
+        marrow.WorldWrite.set_block(removed.dim, removed.x, other_y, removed.z, 0u32)
+    }
+
+    // Close any open screen anchored to this waystone.
+    let si: u64 = 0u64
+    while si < sl[0u64].sessions.len() {
+        if sl[0u64].sessions[si].kind == .Waystone && waystone_id_eq(sl[0u64].sessions[si].waystone_id, wid) {
+            let pid: u32 = sl[0u64].sessions[si].player_id
+            close_screen_for_player(mut sl[0u64], pid)
+        } else {
+            si += 1u64
+        }
+    }
+
+    // Drop exact 1 waystone (+ 1 vine if mossy) when harvested with a valid tool in Survival.
+    // Note: `EV_FLAG_CAN_HARVEST_PENDING` is populated by core once FW-GAP-03 lands.
+    if !committed && !creative && ev.player_id != 0u32 && can_harvest {
+        let drop_mid: u32 = if sl[0u64].cfg.store_waystone_data_on_sneak_break && sneaking {
+            let patch: component.ComponentPatch = build_waystone_item_patch(removed)
+            intern_and_publish_patch(mut sl[0u64], patch) ?? 0u32
+        } else {
+            0u32
+        }
+        let dx: f64 = removed.x.to_f64() + 0.5f64
+        let dy: f64 = (removed.y + 1i32).to_f64() + 0.5f64
+        let dz: f64 = removed.z.to_f64() + 0.5f64
+        drop_item_at(removed.dim, dx, dy, dz, variant_hash(removed.variant), drop_mid, 1i64)
+        if removed.mossy {
+            drop_item_at(removed.dim, dx, dy, dz, content.id_hash_full(ITEM_VINE), 0u32, 1i64)
+        }
+    }
+
+    mark_dirty(mut sl[0u64])
+    broadcast_waystones(mut sl[0u64])
+    release_state(move lease)
+}
+
+/// Ensures a worldgen/command-placed waystone at `(dim, x, y, z)` has a `WaystoneRecord`.
+priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option<u64> needs { marrow.WorldRead, marrow.Save, marrow.Net } {
+    if store_find_at_either_half(st.store, ev.dim, ev.x, ev.y, ev.z) is .Some((idx, _u)) {
+        return .Some(idx)
+    }
+    let .Some(variant) = resolve_variant_from_event(ev) else {
+        return .None
+    }
+    let nm: str = read_block_state_name(marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z))
+    let is_upper: bool = nm.contains("half=upper")
+    let by: i32 = if is_upper { ev.y - 1i32 } else { ev.y }
+    if store_find_at_lower(st.store, ev.dim, ev.x, by, ev.z) is .Some(idx2) {
+        return .Some(idx2)
+    }
+    let facing: Facing = facing_from_state_name(nm) ?? .North
+    let dim_name: str = resolve_dim_name(ev.dim)
+    let id: WaystoneId = create_waystone_id(dim_name, ev.x, by, ev.z)
+    let rec: WaystoneRecord = WaystoneRecord {
+        id
+        name: generate_waystone_name(mut st.rng)
+        dim: ev.dim
+        dim_name: move dim_name
+        x: ev.x
+        y: by
+        z: ev.z
+        variant
+        facing
+        is_global: false
+        mossy: nm.contains("mossy=true")
+        generated: nm.contains("generated=true")
+        waterlogged_lower: nm.contains("waterlogged=true")
+        waterlogged_upper: false
+        owner: uuid_nil()
+        owner_name: ""
+        color: generate_random_color(mut st.rng)
+        payments: Vec.new<PaymentEntry>()
+        looking_rot_r: 0.0f32
+        turning_speed_r: 2.0f32
+        tick_delta: 0u16
+    }
+    let _: bool = store_upsert_waystone(mut st.store, move rec)
+    mark_dirty(mut st)
+    broadcast_waystones(mut st)
+    store_find_by_id(st.store, id)
+}
+
+/// Handles right-clicking either half of a waystone (vine/shears, item bind/scroll/debugger, payment redeem, discover, open GUI).
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let .Some(idx) = ensure_waystone_at(mut sl[0u64], ev) else {
+        release_state(move lease)
+        return
+    }
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    let held_slot: u16 = hand_slot_index(ev.player_id, ev.hand)
+    let held_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, held_slot)
+    let held_h: u64 = if ev.item_hash != 0u64 { ev.item_hash } else { held_sh.key.bits }
+
+    // Let `on_item_action` handle WaystoneScroll, LocalVoid, VoidTotem, and WaystoneDebugger?
+    // Handle them right here with `cancel_event()` so `MarrowBlock.useItemOn` records
+    // `recordHandledItemUseOn` and never falls through to in-air `use()` or opens the GUI behind them!
+    if item_kind_from_hash(held_h) is .Some(kind) {
+        if kind == .LocalVoid || kind == .VoidTotem {
+            handle_bind_item_on_waystone(mut sl[0u64], ev.player_id, held_slot, kind, idx)
+            marrow.Core.cancel_event()
+            release_state(move lease)
+            return
+        }
+        if kind == .WaystoneScroll {
+            handle_scroll_write_on_waystone(mut sl[0u64], ev.player_id, held_slot)
+            marrow.Core.cancel_event()
+            release_state(move lease)
+            return
+        }
+        if kind == .WaystoneDebugger {
+            let msg: str = format_debug_waystone(sl[0u64].store.waystones[idx])
+            notify_player(mut sl[0u64], ev.player_id, false, msg)
+            marrow.Core.cancel_event()
+            release_state(move lease)
+            return
+        }
+    }
+
+    // Apply moss with `minecraft:vine`.
+    if held_h == content.id_hash_full(ITEM_VINE) {
+        if !sl[0u64].store.waystones[idx].mossy {
+            sl[0u64].store.waystones[idx].mossy = true
+            let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
+            sync_waystone_blockstates(snap, true)
+            if !creative {
+                let _: bool = shrink_slot_one(ev.player_id, held_slot)
+            }
+            mark_dirty(mut sl[0u64])
+            broadcast_waystones(mut sl[0u64])
+        }
+        marrow.Core.cancel_event()
+        release_state(move lease)
+        return
+    }
+
+    // Remove moss with `minecraft:shears` and drop 1 `minecraft:vine` at `y + 2`.
+    if held_h == content.id_hash_full(ITEM_SHEARS) {
+        if sl[0u64].store.waystones[idx].mossy {
+            sl[0u64].store.waystones[idx].mossy = false
+            let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
+            sync_waystone_blockstates(snap, true)
+            drop_item_at(
+                snap.dim,
+                snap.x.to_f64() + 0.5f64,
+                (snap.y + 2i32).to_f64() + 0.5f64,
+                snap.z.to_f64() + 0.5f64,
+                content.id_hash_full(ITEM_VINE),
+                0u32,
+                1i64,
+            )
+            mark_dirty(mut sl[0u64])
+            broadcast_waystones(mut sl[0u64])
+        }
+        marrow.Core.cancel_event()
+        release_state(move lease)
+        return
+    }
+
+    // Ignore secondary offhand empty click when main hand already handled/opened.
+    if ev.hand == 1u8 {
+        release_state(move lease)
+        return
+    }
+
+    let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
+    if uuid_is_nil(uuid) {
+        release_state(move lease)
+        return
+    }
+    let perm: u8 = query_player_perm_level(ev.player_id)
+
+    // Sneak-right-click redeems stored `CostType.Item` payments for OP or (if enabled) owner.
+    if sneaking && can_redeem_payments(sl[0u64].cfg, sl[0u64].store.waystones[idx], uuid, perm) {
+        if !sl[0u64].store.waystones[idx].payments.is_empty() {
+            let dim: i32 = sl[0u64].store.waystones[idx].dim
+            let dx: f64 = sl[0u64].store.waystones[idx].x.to_f64() + 0.5f64
+            let dy: f64 = (sl[0u64].store.waystones[idx].y + 2i32).to_f64() + 0.5f64
+            let dz: f64 = sl[0u64].store.waystones[idx].z.to_f64() + 0.5f64
+            let pays: Vec<PaymentEntry> = std.mem.take<Vec<PaymentEntry>>(mut sl[0u64].store.waystones[idx].payments)
+            let pi: u64 = 0u64
+            while pi < pays.len() {
+                drop_item_at(dim, dx, dy, dz, pays[pi].item_hash, 0u32, pays[pi].count.to_i64())
+                pi += 1u64
+            }
+            mark_dirty(mut sl[0u64])
+        }
+        marrow.Core.cancel_event()
+        release_state(move lease)
+        return
+    }
+
+    // Discovery (and optional `discover_with_item` payment for non-global waystones).
+    let wid: WaystoneId = sl[0u64].store.waystones[idx].id
+    let is_glb: bool = sl[0u64].store.waystones[idx].is_global
+    let wname: str = sl[0u64].store.waystones[idx].name.clone()
+    let .Some(pidx) = store_ensure_player(mut sl[0u64].store, uuid) else {
+        release_state(move lease)
+        return
+    }
+    if !player_has_discovered(sl[0u64].store.players[pidx], wid) {
+        if !is_glb {
+            let disc_id: str = normalize_item_id(sl[0u64].cfg.discover_with_item)
+            let disc_amt: i32 = sl[0u64].cfg.take_amount_from_discover_item
+            if !creative && !disc_id.is_empty() && disc_amt > 0i32 {
+                let disc_h: u64 = content.id_hash_full(disc_id)
+                let undo: Vec<(u16, marrow.StackHandle)> = Vec.new<(u16, marrow.StackHandle)>()
+                if !remove_player_item_atomic(ev.player_id, disc_h, disc_amt, mut undo) {
+                    notify_player(mut sl[0u64], ev.player_id, false, "Missing ${disc_amt} of discover item: ${disc_id}")
+                    marrow.Core.cancel_event()
+                    release_state(move lease)
+                    return
+                }
+                notify_player(mut sl[0u64], ev.player_id, false, "Paid ${disc_amt} ${disc_id} for discovery")
+            }
+            notify_player(mut sl[0u64], ev.player_id, false, "[${wname}] has been discovered!")
+        }
+        let _: bool = player_add_discovered(mut sl[0u64].store.players[pidx], wid)
+        mark_dirty(mut sl[0u64])
+    }
+
+    // Claim ownership if currently unowned; otherwise refresh active blockstate.
+    if uuid_is_nil(sl[0u64].store.waystones[idx].owner) {
+        let pname: str = resolve_player_name(ev.player_id)
+        set_waystone_owner(mut sl[0u64], idx, uuid, pname)
+        broadcast_waystones(mut sl[0u64])
+    } else {
+        let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
+        sync_waystone_blockstates(snap, true)
+    }
+
+    let can_ed: bool = can_edit_waystone(sl[0u64].store.waystones[idx], uuid, perm)
+    let can_tg: bool = can_toggle_global(sl[0u64].cfg, sl[0u64].store.waystones[idx], uuid, perm)
+    let wdim: i32 = sl[0u64].store.waystones[idx].dim
+    let wx: i32 = sl[0u64].store.waystones[idx].x
+    let wy: i32 = sl[0u64].store.waystones[idx].y
+    let wz: i32 = sl[0u64].store.waystones[idx].z
+    open_screen_for_player(mut sl[0u64], ev.player_id, uuid, .Waystone, wid, wdim, wx, wy, wz, can_ed, can_tg)
+    marrow.Core.cancel_event()
+    release_state(move lease)
+}
+
+priv fn handle_bind_item_on_waystone(
+    mut st: LiveState,
+    player_id: u32,
+    slot: u16,
+    kind: FwItemKind,
+    ws_idx: u64,
+) needs { marrow.WorldWrite, marrow.Save } {
+    let wid: WaystoneId = st.store.waystones[ws_idx].id
+    let wname: str = st.store.waystones[ws_idx].name.clone()
+    let patch: component.ComponentPatch = build_bound_waystone_patch(wid, wname, kind == .VoidTotem)
+    let .Some(mid) = intern_and_publish_patch(mut st, patch) else { return }
+    let next: marrow.StackHandle = make_slot_stack(item_hash(kind), 1i64, mid)
+    let _: bool = marrow.WorldWrite.set_player_slot(player_id, slot, next)
+}
+
+priv fn handle_scroll_write_on_waystone(
+    mut st: LiveState,
+    player_id: u32,
+    slot: u16,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let uuid: Uuid128 = resolve_player_uuid(player_id)
+    let .Some(pi) = store_find_player(st.store, uuid) else { return }
+    if st.store.players[pi].discovered.is_empty() {
+        return
+    }
+    let merged: Vec<WaystoneId> = Vec.new<WaystoneId>()
+    let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    let cur_mid: u32 = stack_meta_id(cur)
+    if cur_mid != 0u32 {
+        if component.ComponentInternTable.lookup_patch(st.meta, cur_mid) is .Some(p) {
+            if read_scroll_patch(p) is .Some(existing) {
+                let i: u64 = 0u64
+                while i < existing.len() && merged.len() < MAX_SCROLL_WAYSTONES {
+                    push_unique_id(mut merged, existing[i])
+                    i += 1u64
+                }
+            }
+        }
+    }
+    let j: u64 = 0u64
+    while j < st.store.players[pi].discovered.len() && merged.len() < MAX_SCROLL_WAYSTONES {
+        push_unique_id(mut merged, st.store.players[pi].discovered[j])
+        j += 1u64
+    }
+    let patch: component.ComponentPatch = build_scroll_patch(merged.view_of())
+    let .Some(mid) = intern_and_publish_patch(mut st, patch) else { return }
+    let next: marrow.StackHandle = make_slot_stack(item_hash(.WaystoneScroll), 1i64, mid)
+    let _: bool = marrow.WorldWrite.set_player_slot(player_id, slot, next)
+}
+
+priv fn push_unique_id(mut list: Vec<WaystoneId>, id: WaystoneId) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if waystone_id_eq(list[i], id) {
+            return
+        }
+        i += 1u64
+    }
+    list.push(id)
+}
+
+/// Handles `use` / `useOn` / entity-interact for all 7 standalone `fwaystones` items.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some(kind) = item_kind_from_hash(ev.item_hash) else {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    let slot: u16 = hand_slot_index(ev.player_id, ev.hand)
+    let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
+
+    // Entity interaction (WaystoneDebuggerItem on another player once FW-GAP-10 lands).
+    if (ev.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 {
+        if kind == .WaystoneDebugger {
+            let target_eid: ai.EntityId = marrow.event_target_entity(ev)
+            let target_pid: u32 = (target_eid.bits & 0xFFFF_FFFFu64).to_u32()
+            let tuuid: Uuid128 = resolve_player_uuid(target_pid)
+            if !uuid_is_nil(tuuid) {
+                let tname: str = resolve_player_name(target_pid)
+                let (kc, cd): (u64, i32) = if store_find_player(sl[0u64].store, tuuid) is .Some(tpi) {
+                    (sl[0u64].store.players[tpi].discovered.len(), sl[0u64].store.players[tpi].teleport_cooldown)
+                } else {
+                    (0u64, 0i32)
+                }
+                notify_player(mut sl[0u64], ev.player_id, false, format_debug_player(tname, kc, cd))
+                marrow.Core.cancel_event()
+            }
+        }
+        release_state(move lease)
+        return
+    }
+
+    // `useOn` (face 0..=5) vs in-air `use` (face == 255 / -1).
+    let is_use_on: bool = ev.face <= 5u8 && ev.block_state_id != 0u32
+    if is_use_on {
+        if store_find_at_either_half(sl[0u64].store, ev.dim, ev.x, ev.y, ev.z) is .Some((wi, _u)) {
+            if kind == .LocalVoid || kind == .VoidTotem {
+                handle_bind_item_on_waystone(mut sl[0u64], ev.player_id, slot, kind, wi)
+                marrow.Core.cancel_event()
+                release_state(move lease)
+                return
+            }
+            if kind == .WaystoneScroll {
+                handle_scroll_write_on_waystone(mut sl[0u64], ev.player_id, slot)
+                marrow.Core.cancel_event()
+                release_state(move lease)
+                return
+            }
+            if kind == .WaystoneDebugger {
+                let msg: str = format_debug_waystone(sl[0u64].store.waystones[wi])
+                notify_player(mut sl[0u64], ev.player_id, false, msg)
+                marrow.Core.cancel_event()
+                release_state(move lease)
+                return
+            }
+        }
+        // Let non-waystone `useOn` pass so vanilla calls in-air `use()`.
+        release_state(move lease)
+        return
+    }
+
+    // In-air `use()`.
+    match kind {
+        .PocketWormhole => {
+            if !uuid_is_nil(uuid) {
+                open_screen_for_player(mut sl[0u64], ev.player_id, uuid, .PocketWormhole, waystone_id_zero(), ev.dim, ev.x, ev.y, ev.z, false, false)
+                marrow.Core.cancel_event()
+            }
+        },
+        .AbyssWatcher => {
+            if !uuid_is_nil(uuid) {
+                open_screen_for_player(mut sl[0u64], ev.player_id, uuid, .AbyssWatcher, waystone_id_zero(), ev.dim, ev.x, ev.y, ev.z, false, false)
+                marrow.Core.cancel_event()
+            }
+        },
+        .VoidTotem => {
+            // Sneak-use unbinds `VoidTotem` (matches `LocalVoidItem` with `canTeleport = false`).
+            if sneaking {
+                let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.VoidTotem), 1i64, 0u32))
+                marrow.Core.cancel_event()
+            }
+        },
+        .LocalVoid => {
+            if sneaking {
+                let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.LocalVoid), 1i64, 0u32))
+                marrow.Core.cancel_event()
+            } else {
+                let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+                let mid: u32 = if ev.meta_id != 0u32 { ev.meta_id } else { stack_meta_id(cur) }
+                let bound: Option<WaystoneId> = if mid != 0u32 {
+                    match component.ComponentInternTable.lookup_patch(sl[0u64].meta, mid) {
+                        .Some(p) => read_bound_waystone_patch(p),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                if bound is .Some(tid) {
+                    if store_find_by_id(sl[0u64].store, tid) is .None {
+                        // Upstream clears stale binding when target waystone no longer exists.
+                        let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.LocalVoid), 1i64, 0u32))
+                        marrow.Core.cancel_event()
+                    } else {
+                        let take: bool = !sl[0u64].cfg.free_local_void_teleport
+                        if execute_teleport(mut sl[0u64], ev.player_id, tid, .LocalVoid, waystone_id_zero(), take, false) is .Ok(_) {
+                            if !creative && sl[0u64].cfg.consume_local_void_on_use {
+                                let _: bool = shrink_slot_one(ev.player_id, slot)
+                            }
+                            marrow.Core.cancel_event()
+                        }
+                    }
+                }
+            }
+        },
+        .WaystoneScroll => {
+            if !uuid_is_nil(uuid) {
+                let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+                let mid: u32 = if ev.meta_id != 0u32 { ev.meta_id } else { stack_meta_id(cur) }
+                let list_opt: Option<Vec<WaystoneId>> = if mid != 0u32 {
+                    match component.ComponentInternTable.lookup_patch(sl[0u64].meta, mid) {
+                        .Some(p) => read_scroll_patch(p),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                if list_opt is .Some(ids) && !ids.is_empty() {
+                    let learned: u64 = learn_waystone_list(mut sl[0u64], ev.player_id, uuid, ids.view_of())
+                    if learned > 0u64 {
+                        if !creative {
+                            let _: bool = shrink_slot_one(ev.player_id, slot)
+                        }
+                        let msg: str = if learned == 1u64 { "Learned one new waystone!" } else { "Learned ${learned} new waystones!" }
+                        notify_player(mut sl[0u64], ev.player_id, false, msg)
+                    } else {
+                        // Upstream clears `WAYSTONES` component when nothing new was learned.
+                        let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.WaystoneScroll), 1i64, 0u32))
+                        notify_player(mut sl[0u64], ev.player_id, false, "No new waystones learned!")
+                    }
+                    marrow.Core.cancel_event()
+                }
+            }
+        },
+        .ScrollOfInfiniteKnowledge => {
+            if !uuid_is_nil(uuid) {
+                let all_ids: Vec<WaystoneId> = Vec.with_capacity<WaystoneId>(sl[0u64].store.waystones.len())
+                let i: u64 = 0u64
+                while i < sl[0u64].store.waystones.len() {
+                    all_ids.push(sl[0u64].store.waystones[i].id)
+                    i += 1u64
+                }
+                let learned: u64 = learn_waystone_list(mut sl[0u64], ev.player_id, uuid, all_ids.view_of())
+                if learned > 0u64 {
+                    if !creative && sl[0u64].cfg.consume_infinite_knowledge_scroll_on_use {
+                        let _: bool = shrink_slot_one(ev.player_id, slot)
+                    }
+                    let msg: str = if learned == 1u64 { "Learned one waystone!" } else { "Learned ${learned} waystones!" }
+                    notify_player(mut sl[0u64], ev.player_id, false, msg)
+                } else {
+                    notify_player(mut sl[0u64], ev.player_id, false, "You already know everything there is to know!")
+                }
+                marrow.Core.cancel_event()
+            }
+        },
+        .WaystoneDebugger => {},
+    }
+    release_state(move lease)
+}
+
+priv fn learn_waystone_list(
+    mut st: LiveState,
+    player_id: u32,
+    uuid: Uuid128,
+    ids: [WaystoneId],
+) -> u64 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(pi) = store_ensure_player(mut st.store, uuid) else { return 0u64 }
+    let pname: str = resolve_player_name(player_id)
+    let learned: u64 = 0u64
+    let owner_changed: bool = false
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: WaystoneId = ids[i]
+        if store_find_by_id(st.store, id) is .Some(wi) {
+            if player_add_discovered(mut st.store.players[pi], id) {
+                learned += 1u64
+                if uuid_is_nil(st.store.waystones[wi].owner) {
+                    set_waystone_owner(mut st, wi, uuid, pname)
+                    owner_changed = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    if learned > 0u64 {
+        mark_dirty(mut st)
+        if owner_changed {
+            broadcast_waystones(mut st)
+        }
+        send_player_sync(mut st, player_id, uuid)
+    }
+    learned
+}
+
+/// Combat damage hook: applies `cooldown_ticks_when_hurt` to injured players.
+/// Note: `BYPASSES_INVULNERABILITY` filtering and `Void Totem` lethal-damage intercept
+/// await `FW-GAP-05` (we never waste a Void Totem inside pre-mitigation `hurtServer` HEAD).
+pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.Save, marrow.Net } {
+    let dmg: marrow.CombatEvent = marrow.current_combat_event()
+    if !std.f32.is_finite(dmg.amount) || dmg.amount <= 0.0f32 {
+        return
+    }
+    let victim_pid: u32 = (dmg.target_id & 0xFFFF_FFFFu64).to_u32()
+    if victim_pid == 0u32 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let cd: i32 = sl[0u64].cfg.teleportation_cooldown.cooldown_ticks_when_hurt
+    if cd > 0i32 && (dmg.flags & 1u32) == 0u32 {
+        let uuid: Uuid128 = resolve_player_uuid(victim_pid)
+        if !uuid_is_nil(uuid) {
+            if store_ensure_player(mut sl[0u64].store, uuid) is .Some(pi) {
+                sl[0u64].store.players[pi].teleport_cooldown = cd
+                mark_dirty(mut sl[0u64])
+                send_player_sync(mut sl[0u64], victim_pid, uuid)
+            }
+        }
+    }
+    release_state(move lease)
+}
+
+/// Handles `/fwaystones` server commands, strictly enforcing `CommandEvent.perm_level`.
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ce: marrow.CommandEvent = marrow.current_command_event()
+    let cmd: FwCommand = parse_fw_command(ce.text)
+    if cmd == .NotOurs {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    let req: u8 = command_required_perm(cmd)
+    if ce.perm_level < req {
+        notify_player(mut sl[0u64], ce.sender_id, false, "You do not have permission to run this command.")
+        release_state(move lease)
+        return
+    }
+
+    match cmd {
+        .DeleteDimension => {
+            if ce.sender_id != 0u32 {
+                let dim: i32 = marrow.WorldRead.player_dim(ce.sender_id)
+                let dim_name: str = resolve_dim_name(dim)
+                let removed: Vec<WaystoneRecord> = store_remove_dimension(mut sl[0u64].store, dim_name)
+                let i: u64 = 0u64
+                while i < removed.len() {
+                    let r: WaystoneRecord = clone_waystone(removed[i])
+                    if !uuid_is_nil(r.owner) {
+                        r.owner = uuid_nil()
+                        r.owner_name = ""
+                        sync_waystone_blockstates(r, true)
+                    }
+                    i += 1u64
+                }
+                mark_dirty(mut sl[0u64])
+                broadcast_waystones(mut sl[0u64])
+                let pids: [u32; 128] = [0u32; 128]
+                let pn: u32 = marrow.WorldRead.player_list(mut pids)
+                let k: u64 = 0u64
+                while k < pn.to_u64() && k < 128u64 {
+                    let pu: Uuid128 = resolve_player_uuid(pids[k])
+                    if !uuid_is_nil(pu) {
+                        send_player_sync(mut sl[0u64], pids[k], pu)
+                    }
+                    k += 1u64
+                }
+                notify_player(mut sl[0u64], ce.sender_id, false, "[Wraith Waystones] Removed all waystones from ${dim_name}!")
+            }
+        },
+        .ForgetAllSelf => {
+            if ce.sender_id != 0u32 {
+                let uuid: Uuid128 = resolve_player_uuid(ce.sender_id)
+                if !uuid_is_nil(uuid) {
+                    let sp: bool = is_singleplayer_world()
+                    let cleared: Vec<WaystoneId> = store_forget_all(mut sl[0u64].store, uuid, sp)
+                    sync_cleared_owners(mut sl[0u64], cleared.view_of())
+                    mark_dirty(mut sl[0u64])
+                    send_player_sync(mut sl[0u64], ce.sender_id, uuid)
+                    notify_player(mut sl[0u64], ce.sender_id, false, "[Wraith Waystones] All waystones have been forgotten!")
+                }
+            }
+        },
+        .ForgetAllPlayer { target_name } => {
+            let pids: [u32; 128] = [0u32; 128]
+            let pn: u32 = marrow.WorldRead.player_list(mut pids)
+            let found_pid: u32 = 0u32
+            let i: u64 = 0u64
+            while i < pn.to_u64() && i < 128u64 {
+                if marrow.WorldRead.player_name(pids[i]) == target_name {
+                    found_pid = pids[i]
+                    break
+                }
+                i += 1u64
+            }
+            if found_pid != 0u32 {
+                let tuuid: Uuid128 = resolve_player_uuid(found_pid)
+                if !uuid_is_nil(tuuid) {
+                    let sp: bool = is_singleplayer_world()
+                    let cleared: Vec<WaystoneId> = store_forget_all(mut sl[0u64].store, tuuid, sp)
+                    sync_cleared_owners(mut sl[0u64], cleared.view_of())
+                    mark_dirty(mut sl[0u64])
+                    send_player_sync(mut sl[0u64], found_pid, tuuid)
+                    notify_player(mut sl[0u64], ce.sender_id, false, "[Wraith Waystones] All waystones have been forgotten for ${target_name}!")
+                }
+            } else {
+                notify_player(mut sl[0u64], ce.sender_id, false, "[Wraith Waystones] Player not found: ${target_name}")
+            }
+        },
+        .Reload => {
+            sl[0u64].cfg = load_config()
+            let pids: [u32; 128] = [0u32; 128]
+            let pn: u32 = marrow.WorldRead.player_list(mut pids)
+            let i: u64 = 0u64
+            while i < pn.to_u64() && i < 128u64 {
+                send_config_sync(sl[0u64], pids[i])
+                i += 1u64
+            }
+            notify_player(mut sl[0u64], ce.sender_id, false, "[Wraith Waystones] Configuration reloaded.")
+        },
+        .InvalidUsage => {
+            notify_player(mut sl[0u64], ce.sender_id, false, "Usage: /fwaystones <delete|forget_all [player]|reload>")
+        },
+        .NotOurs => {},
+    }
+    release_state(move lease)
+}
+
+priv fn sync_cleared_owners(mut st: LiveState, cleared: [WaystoneId]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if cleared.is_empty() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < cleared.len() {
+        if store_find_by_id(st.store, cleared[i]) is .Some(wi) {
+            let snap: WaystoneRecord = clone_waystone(st.store.waystones[wi])
+            play_world_sound(SND_AMETHYST_BREAK, snap.dim, snap.x.to_f64() + 0.5f64, snap.y.to_f64() + 0.5f64, snap.z.to_f64() + 0.5f64)
+            play_world_sound(SND_ENDER_EYE_DEATH, snap.dim, snap.x.to_f64() + 0.5f64, snap.y.to_f64() + 0.5f64, snap.z.to_f64() + 0.5f64)
+            sync_waystone_blockstates(snap, true)
+        }
+        i += 1u64
+    }
+    broadcast_waystones(mut st)
+}
+
+// ---------------------------------------------------------------------------
+// Networking hooks (C2S & S2C)
+// ---------------------------------------------------------------------------
+
+/// Server-side C2S packet handler (strictly rate-limited, bounded, and server-authoritative).
+pub fn on_net_c2s() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ch: u64 = marrow.channel_hash(NET_CHANNEL_C2S)
+    let tick: u64 = marrow.Core.tick()
+    let buf: [u8; 512] = [0u8; 512]
+    let handled: u64 = 0u64
+    while handled < NET_RECV_PER_HOOK {
+        let .Some((sender_id, len)) = marrow.Net.recv(ch, mut buf) else {
+            break
+        }
+        handled += 1u64
+        if sender_id == 0u32 || len.to_u64() > NET_C2S_MAX_BYTES {
+            continue
+        }
+        if !check_rate_limit(mut sl[0u64], sender_id, tick) {
+            continue
+        }
+        let .Some(pkt) = decode_c2s(buf[0u64..len.to_u64()]) else {
+            continue
+        }
+        handle_c2s_packet(mut sl[0u64], sender_id, move pkt)
+    }
+    release_state(move lease)
+}
+
+priv fn handle_c2s_packet(
+    mut st: LiveState,
+    sender_id: u32,
+    move pkt: C2sPacket,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let uuid: Uuid128 = resolve_player_uuid(sender_id)
+    if uuid_is_nil(uuid) {
+        return
+    }
+    let perm: u8 = query_player_perm_level(sender_id)
+    match pkt {
+        .RequestSync => {
+            send_config_sync(st, sender_id)
+            send_waystones_to(st, sender_id)
+            send_player_sync(mut st, sender_id, uuid)
+        },
+        .CloseScreen => {
+            set_session(mut st, sender_id, .None, waystone_id_zero())
+            let _: bool = marrow.WorldWrite.close_screen(sender_id)
+        },
+        .SyncPrefs { prefs } => {
+            if store_ensure_player(mut st.store, uuid) is .Some(pi) {
+                st.store.players[pi].prefs = prefs
+                mark_dirty(mut st)
+                send_player_sync(mut st, sender_id, uuid)
+            }
+        },
+        .Forget { id } => {
+            let (alive, _c, _f, _v): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(sender_id)
+            if !alive || remove_if_invalid(mut st, id) {
+                return
+            }
+            let sp: bool = is_singleplayer_world()
+            let (forgot, owner_cleared): (bool, bool) = store_forget_waystone(mut st.store, uuid, id, sp)
+            if owner_cleared {
+                let one: [WaystoneId; 1] = [id]
+                sync_cleared_owners(mut st, one)
+            }
+            if forgot || owner_cleared {
+                let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+                let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+                play_world_sound(SND_ANVIL_BREAK, pdim, ppos.x, ppos.y, ppos.z)
+                mark_dirty(mut st)
+                send_player_sync(mut st, sender_id, uuid)
+            }
+        },
+        .RemoveOwner { id } => {
+            let (alive, _c, _f, _v): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(sender_id)
+            if !alive || remove_if_invalid(mut st, id) {
+                return
+            }
+            let .Some(wi) = store_find_by_id(st.store, id) else { return }
+            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+            let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+            if !can_access_waystone(st.store.waystones[wi], pdim, ppos) {
+                return
+            }
+            // Hardened vs upstream: always check against `waystone.owner`, never a client-supplied UUID.
+            if !can_edit_waystone(st.store.waystones[wi], uuid, perm) {
+                return
+            }
+            set_waystone_owner(mut st, wi, uuid_nil(), "")
+            broadcast_waystones(mut st)
+            let can_ed: bool = can_edit_waystone(st.store.waystones[wi], uuid, perm)
+            let can_tg: bool = can_toggle_global(st.cfg, st.store.waystones[wi], uuid, perm)
+            send_s2c(sender_id, .OpenScreen { kind: .Waystone, waystone_id: id, can_edit: can_ed, can_toggle_global: can_tg })
+            if !st.client_has_remote_sync {
+                st.ui.can_edit = can_ed
+                st.ui.can_toggle_global = can_tg
+            }
+        },
+        .Rename { id, name } => {
+            let (alive, _c, _f, _v): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(sender_id)
+            if !alive || remove_if_invalid(mut st, id) {
+                return
+            }
+            let .Some(wi) = store_find_by_id(st.store, id) else { return }
+            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+            let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+            if !can_access_waystone(st.store.waystones[wi], pdim, ppos) {
+                return
+            }
+            if !can_edit_waystone(st.store.waystones[wi], uuid, perm) {
+                return
+            }
+            let .Some(clean) = sanitize_waystone_name(name) else { return }
+            st.store.waystones[wi].name = move clean
+            mark_dirty(mut st)
+            broadcast_waystones(mut st)
+        },
+        .ToggleGlobal { id } => {
+            let (alive, _c, _f, _v): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(sender_id)
+            if !alive || remove_if_invalid(mut st, id) {
+                return
+            }
+            let .Some(wi) = store_find_by_id(st.store, id) else { return }
+            let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
+            let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
+            if !can_access_waystone(st.store.waystones[wi], pdim, ppos) {
+                return
+            }
+            if !can_toggle_global(st.cfg, st.store.waystones[wi], uuid, perm) {
+                return
+            }
+            st.store.waystones[wi].is_global = !st.store.waystones[wi].is_global
+            mark_dirty(mut st)
+            broadcast_waystones(mut st)
+        },
+        .Teleport { target, source, source_id } => {
+            if source == .VoidTotem || source == .LocalVoid {
+                return
+            }
+            if execute_teleport(mut st, sender_id, target, source, source_id, true, true) is .Ok(_) {
+                close_screen_for_player(mut st, sender_id)
+            }
+        },
+    }
+}
+
+/// Client-side S2C packet handler (uses heap buffer to keep render-thread stack tiny).
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ch: u64 = marrow.channel_hash(NET_CHANNEL_S2C)
+    let buf: Vec<u8> = Vec.filled<u8>(NET_S2C_MAX_BYTES, 0u8)
+    let handled: u64 = 0u64
+    while handled < NET_RECV_PER_HOOK {
+        let .Some((_from, len)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else {
+            break
+        }
+        handled += 1u64
+        if len.to_u64() > NET_S2C_MAX_BYTES {
+            continue
+        }
+        let .Some(pkt) = decode_s2c(buf[0u64..len.to_u64()]) else {
+            continue
+        }
+        match pkt {
+            .SyncWaystones { waystones } => {
+                // Preserve transient `looking_rot_r` on already-known waystones.
+                let next: Vec<WaystoneRecord> = move waystones
+                let i: u64 = 0u64
+                while i < next.len() {
+                    let j: u64 = 0u64
+                    while j < sl[0u64].client_waystones.len() {
+                        if waystone_id_eq(next[i].id, sl[0u64].client_waystones[j].id) {
+                            next[i].looking_rot_r = sl[0u64].client_waystones[j].looking_rot_r
+                            next[i].turning_speed_r = sl[0u64].client_waystones[j].turning_speed_r
+                            break
+                        }
+                        j += 1u64
+                    }
+                    i += 1u64
+                }
+                sl[0u64].client_waystones = move next
+                sl[0u64].client_has_remote_sync = true
+            },
+            .SyncPlayer { data } => {
+                sl[0u64].client_player = move data
+                sl[0u64].client_has_remote_sync = true
+            },
+            .OpenScreen { kind, waystone_id, can_edit, can_toggle_global } => {
+                apply_client_open_screen(mut sl[0u64], kind, waystone_id, can_edit, can_toggle_global)
+            },
+            .VoidRevive => {
+                sl[0u64].void_revive_count += 1u32
+                // `LocalPlayer.displayItemActivation` + `TOTEM_OF_UNDYING` tracking emitter await FW-GAP-05.
+            },
+            .Notify { overlay, text } => {
+                let _ov: bool = overlay
+                sl[0u64].ui.status_text = move text
+                sl[0u64].ui.status_ticks = 80u16
+            },
+            .SyncConfig { cost_type, cost_item, base_cost, cost_per_block, cost_mult_dim, global_perm } => {
+                sl[0u64].cfg.teleportation_cost.cost_type = cost_type
+                sl[0u64].cfg.teleportation_cost.cost_item = move cost_item
+                sl[0u64].cfg.teleportation_cost.base_cost = base_cost
+                sl[0u64].cfg.teleportation_cost.cost_per_block_distance = cost_per_block
+                sl[0u64].cfg.teleportation_cost.cost_multiplier_between_dimensions = cost_mult_dim
+                sl[0u64].cfg.global_mode_toggle_permission_levels = global_perm
+            },
+            .CloseScreen => {
+                ui_clear_screen(mut sl[0u64].ui)
+                let _: bool = marrow.Ui.close_local_screen()
+            },
+        }
+    }
+    release_state(move lease)
+}
+
+// ---------------------------------------------------------------------------
+// 2D HUD/GUI & 3D world render hooks
+// ---------------------------------------------------------------------------
+
+/// Renders the active `fwaystones` screen (never leaks onto `TitleScreen`, `PauseScreen`, or `ChatScreen`).
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].ui.screen == .None {
+        release_state(move lease)
+        return
+    }
+    // Guard against drawing over an unrelated vanilla/other-mod screen.
+    let sid: u32 = marrow.Ui.gui_screen_id()
+    let expected_sid: u32 = match sl[0u64].ui.screen {
+        .Waystone => SCREEN_ID_WAYSTONE.to_u32(),
+        .PocketWormhole => SCREEN_ID_POCKET_WORMHOLE.to_u32(),
+        .AbyssWatcher => SCREEN_ID_ABYSS_WATCHER.to_u32(),
+        .None => 0u32,
+    }
+    if sid != 0u32 && sid != expected_sid {
+        release_state(move lease)
+        return
+    }
+    if marrow.Ui.gui_screen_open() {
+        sl[0u64].ui.saw_host_screen = true
+    } else if sl[0u64].ui.saw_host_screen {
+        ui_clear_screen(mut sl[0u64].ui)
+        release_state(move lease)
+        return
+    }
+
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let pdim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let pdim_name: str = resolve_dim_name(pdim)
+    let mods: u8 = marrow.Input.mods_mask()
+    let shift: bool = (mods & marrow.MOD_SHIFT) != 0u8
+        || marrow.Input.key_down(marrow.KEY_LEFT_SHIFT)
+        || marrow.Input.key_down(marrow.KEY_RIGHT_SHIFT)
+    let scroll: f32 = marrow.Input.scroll_delta()
+
+    let prefs: PlayerPrefs = sl[0u64].client_player.prefs
+    let ui_tmp: ClientUiState = std.mem.replace<ClientUiState>(mut sl[0u64].ui, ClientUiState.new())
+    let rng_tmp: u64 = sl[0u64].rng
+    let act: GuiAction = draw_waystone_gui(
+        mut ui_tmp,
+        mut rng_tmp,
+        sl[0u64].client_waystones.view_of(),
+        sl[0u64].client_player.discovered.view_of(),
+        prefs,
+        sl[0u64].cfg,
+        ppos,
+        pdim_name,
+        shift,
+        scroll,
+    )
+    sl[0u64].ui = move ui_tmp
+    sl[0u64].rng = rng_tmp
+
+    match act {
+        .None => {},
+        .Close => {
+            let cur_prefs: PlayerPrefs = sl[0u64].client_player.prefs
+            ui_clear_screen(mut sl[0u64].ui)
+            let _: bool = marrow.Ui.close_local_screen()
+            send_c2s(.SyncPrefs { prefs: cur_prefs })
+            send_c2s(.CloseScreen)
+        },
+        .Teleport { target, source } => {
+            let src_id: WaystoneId = if source == .Waystone { sl[0u64].ui.current_id } else { waystone_id_zero() }
+            send_c2s(.Teleport { target, source, source_id: src_id })
+        },
+        .Forget { id } => {
+            let is_cur: bool = sl[0u64].ui.screen == .Waystone && waystone_id_eq(sl[0u64].ui.current_id, id)
+            send_c2s(.Forget { id })
+            if is_cur {
+                ui_clear_screen(mut sl[0u64].ui)
+                let _: bool = marrow.Ui.close_local_screen()
+                send_c2s(.CloseScreen)
+            }
+        },
+        .Rename { id, name } => {
+            send_c2s(.Rename { id, name: move name })
+        },
+        .ToggleGlobal { id } => {
+            send_c2s(.ToggleGlobal { id })
+        },
+        .RemoveOwner { id } => {
+            send_c2s(.RemoveOwner { id })
+        },
+        .SyncPrefs { prefs: np } => {
+            sl[0u64].client_player.prefs = np
+            send_c2s(.SyncPrefs { prefs: np })
+        },
+    }
+    release_state(move lease)
+}
+
+/// Renders the floating animated 3D Abyss Watcher above every visible active waystone.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Assets, marrow.Gpu, marrow.WorldRead } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let tick: u64 = marrow.Core.tick()
+    let rc: WatcherRenderCache = sl[0u64].render
+    render_active_watchers(mut rc, sl[0u64].client_waystones.view_of(), tick)
+    sl[0u64].render = rc
+    release_state(move lease)
+}
+
+// ---------------------------------------------------------------------------
+// Test/inspection snapshot helpers (pure `marrow.Core` state lease)
+// ---------------------------------------------------------------------------
+
+/// Compact read-only snapshot of `LiveState` for `SimHost` tests.
+@derive(Eq)
+pub struct LiveSnapshot {
+    /// Number of server-stored waystones.
+    pub waystone_count: u64
+    /// Number of server-tracked players.
+    pub player_count: u64
+    /// Currently open client screen kind.
+    pub screen: ScreenKind
+    /// Currently active page on `WaystoneBlockScreen`.
+    pub page: WaystonePage
+    /// Whether a GUI text box currently has focus.
+    pub text_focused: bool
+    /// Last server-emitted notice text.
+    pub last_notice: str
+    /// Last teleport denial reason, if any.
+    pub last_deny: Option<TeleportDeny>
+    /// Number of `VoidRevive` S2C events seen.
+    pub void_revive_count: u32
+}
+
+/// Returns a `LiveSnapshot` of the active `LiveState`.
+pub fn live_snapshot() -> LiveSnapshot needs { marrow.Core } {
+    let .Some(lease) = claim_state() else {
+        return LiveSnapshot {
+            waystone_count: 0u64
+            player_count: 0u64
+            screen: .None
+            page: .Waystones
+            text_focused: false
+            last_notice: ""
+            last_deny: .None
+            void_revive_count: 0u32
+        }
+    }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let snap: LiveSnapshot = LiveSnapshot {
+        waystone_count: sl[0u64].store.waystones.len()
+        player_count: sl[0u64].store.players.len()
+        screen: sl[0u64].ui.screen
+        page: sl[0u64].ui.page
+        text_focused: sl[0u64].ui.text_focused
+        last_notice: sl[0u64].last_notice.text.clone()
+        last_deny: sl[0u64].last_deny
+        void_revive_count: sl[0u64].void_revive_count
+    }
+    release_state(move lease)
+    snap
+}
+
+/// Returns a cloned `WaystoneRecord` at lower position `(dim, x, y, z)`, if present.
+pub fn live_waystone_at(dim: i32, x: i32, y: i32, z: i32) -> Option<WaystoneRecord> needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return .None }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let out: Option<WaystoneRecord> = match store_find_at_lower(sl[0u64].store, dim, x, y, z) {
+        .Some(i) => .Some(clone_waystone(sl[0u64].store.waystones[i])),
+        .None => .None,
+    }
+    release_state(move lease)
+    out
+}
+
+/// Returns a cloned `PlayerWaystoneData` for `uuid`, if tracked.
+pub fn live_player_data(uuid: Uuid128) -> Option<PlayerWaystoneData> needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return .None }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let out: Option<PlayerWaystoneData> = match store_find_player(sl[0u64].store, uuid) {
+        .Some(i) => .Some(clone_player_data(sl[0u64].store.players[i])),
+        .None => .None,
+    }
+    release_state(move lease)
+    out
+}
+
+/// Invokes `try_trigger_void_totem` against the active `LiveState` (for `SimHost` tests until `FW-GAP-05` lands).
+pub fn live_try_void_totem(
+    player_id: u32,
+    bypasses_invuln: bool,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(lease) = claim_state() else { return false }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ok: bool = try_trigger_void_totem(mut sl[0u64], player_id, bypasses_invuln)
+    release_state(move lease)
+    ok
+}
+
+/// Sets `ui.text_focused` in `LiveState` for testing two-step `Escape` edge transitions.
+pub fn live_set_text_focused_for_test(focused: bool) needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].ui.text_focused = focused
+    release_state(move lease)
+}
+
+/// Marks a waystone at `(dim, x, y, z)` as `generated = true/false` (for `SimHost` tests).
+pub fn live_set_generated_for_test(dim: i32, x: i32, y: i32, z: i32, gen: bool) needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if store_find_at_lower(sl[0u64].store, dim, x, y, z) is .Some(i) {
+        sl[0u64].store.waystones[i].generated = gen
+    }
+    release_state(move lease)
+}

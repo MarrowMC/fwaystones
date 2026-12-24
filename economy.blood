@@ -1,0 +1,543 @@
+namespace fwaystones
+
+// Server-authoritative teleportation cost math, vanilla XP curve math,
+// permission checks, cooldown formatting, and safe landing-spot search.
+
+/// Reason a teleportation check or execution was denied.
+@derive(Copy, Eq)
+pub enum TeleportDeny {
+    /// Target waystone does not exist or was removed.
+    InvalidWaystone
+    /// Player is dead or missing.
+    PlayerDead
+    /// Player has not discovered the target waystone and it is not global.
+    Undiscovered
+    /// Source waystone is missing, in another dimension, or beyond 8 blocks; or required item is not held.
+    InvalidSource
+    /// Player is still on teleport cooldown.
+    Cooldown
+    /// Source dimension is blacklisted.
+    BlacklistedSource
+    /// Destination dimension is blacklisted.
+    BlacklistedDestination
+    /// Insufficient health + absorption for `CostType.Health`.
+    InsufficientHealth
+    /// Insufficient hunger + saturation for `CostType.Hunger`.
+    InsufficientHunger
+    /// Insufficient XP points for `CostType.Experience`.
+    InsufficientXp
+    /// Insufficient XP levels for `CostType.Level`.
+    InsufficientLevel
+    /// Insufficient items for `CostType.Item`.
+    InsufficientItem
+    /// Computed cost was non-finite, negative, or overflowed `i32`.
+    InvalidCost
+    /// No safe 2-block-tall non-lava landing spot exists around the destination waystone.
+    UnsafeLanding
+    /// Host failed to apply the cost deduction (fail-closed; for example `FW-GAP-01` or `FW-GAP-04`).
+    CostDeductionUnavailable
+    /// Host rejected the teleport command.
+    TeleportFailed
+}
+
+/// Snapshot of a player's server-verified resources for `evaluate_teleport_cost`.
+@derive(Copy, Eq)
+pub struct PlayerEconomySnapshot {
+    /// True when the player is alive (`!PLAYER_FLAG_DEAD` and `health > 0`).
+    pub alive: bool
+    /// True when the player is in Creative or Spectator mode (free teleport).
+    pub free_mode: bool
+    /// Current health points.
+    pub health: f32
+    /// Current absorption points.
+    pub absorption: f32
+    /// Current hunger food level (`0..=20`).
+    pub food: u32
+    /// Current food saturation.
+    pub saturation: f32
+    /// Current food exhaustion (`0.0` until `FW-GAP-04` exposes it).
+    pub exhaustion: f32
+    /// Current XP level.
+    pub xp_level: i32
+    /// Current XP progress within `xp_level` (`[0.0, 1.0)`).
+    pub xp_progress: f32
+    /// Total count of `cost_item` held in the player's inventory.
+    pub cost_item_count: i64
+    /// Remaining teleport cooldown in ticks.
+    pub cooldown_ticks: i32
+}
+
+/// Outcome of `evaluate_teleport_cost`.
+@derive(Copy, Eq)
+pub enum TeleportCheck {
+    /// Teleport is permitted; `cost` is the exact amount to deduct (`0` when free).
+    Allowed {
+        /// Exact non-negative cost to deduct in the active `CostType` unit.
+        pub cost: i32
+    }
+    /// Teleport is denied with `reason`.
+    Denied {
+        /// Denial reason.
+        pub reason: TeleportDeny
+    }
+}
+
+/// Candidate safe landing position and arrival yaw.
+@derive(Copy)
+pub struct LandingSpot {
+    /// World-space landing position (feet center).
+    pub pos: marrow.Vec3d
+    /// Arrival yaw in degrees facing the waystone.
+    pub yaw: f32
+}
+
+/// Computes the exact upstream teleportation cost with strict NaN/Inf/negative/overflow guards.
+/// Returns `.None` if inputs are non-finite or overflow `i32`.
+@budget(max_heap_allocs: 0)
+pub fn compute_teleport_cost(
+    cost_cfg: CostSettings,
+    start_pos: marrow.Vec3d,
+    end_x: i32,
+    end_y: i32,
+    end_z: i32,
+    start_dim: str,
+    end_dim: str,
+) -> Option<i32> {
+    if cost_cfg.cost_type == .None {
+        return .Some(0i32)
+    }
+    if !std.f64.is_finite(start_pos.x)
+        || !std.f64.is_finite(start_pos.y)
+        || !std.f64.is_finite(start_pos.z)
+        || !std.f32.is_finite(cost_cfg.cost_per_block_distance)
+        || !std.f32.is_finite(cost_cfg.cost_multiplier_between_dimensions)
+        || cost_cfg.base_cost < 0i32
+        || cost_cfg.cost_per_block_distance < 0.0f32
+        || cost_cfg.cost_multiplier_between_dimensions < 0.0f32
+    {
+        return .None
+    }
+    let cost: f64 = cost_cfg.base_cost.to_f64()
+    if start_dim == end_dim {
+        // Upstream: startPos.add(0, 0.5, 0).distanceTo(Vec3.atCenterOf(way_getPos())) - 1.4142
+        let dx: f64 = (end_x.to_f64() + 0.5f64) - start_pos.x
+        let dy: f64 = (end_y.to_f64() + 0.5f64) - (start_pos.y + 0.5f64)
+        let dz: f64 = (end_z.to_f64() + 0.5f64) - start_pos.z
+        let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+        if !std.f64.is_finite(dist_sq) {
+            return .None
+        }
+        let dist: f64 = std.f64.sqrt(dist_sq) - 1.4142f64
+        let eff: f64 = if dist > 0.0f64 { dist } else { 0.0f64 }
+        cost = cost + eff * cost_cfg.cost_per_block_distance.to_f64()
+    } else {
+        cost = cost * cost_cfg.cost_multiplier_between_dimensions.to_f64()
+    }
+    if !std.f64.is_finite(cost) || cost < 0.0f64 {
+        return .None
+    }
+    let rounded: f64 = std.f64.floor(cost + 0.5f64)
+    if rounded > 2_147_483_647.0f64 {
+        return .None
+    }
+    .Some(rounded.to_i32())
+}
+
+/// Returns vanilla XP points required to advance from `level` to `level + 1`.
+@budget(max_heap_allocs: 0)
+pub fn xp_to_next_level(level: i32) -> i64 {
+    if level <= 0i32 {
+        return 7i64
+    }
+    let l: i64 = level.to_i64()
+    if l >= 30i64 {
+        112i64 + (l - 30i64) * 9i64
+    } else if l >= 15i64 {
+        37i64 + (l - 15i64) * 5i64
+    } else {
+        7i64 + l * 2i64
+    }
+}
+
+/// Returns total vanilla XP points needed to reach the start of `level` from level `0`.
+@budget(max_heap_allocs: 0)
+pub fn xp_at_level(level: i32) -> i64 {
+    if level <= 0i32 {
+        return 0i64
+    }
+    let l: i64 = if level > 20_000i32 { 20_000i64 } else { level.to_i64() }
+    if l <= 16i64 {
+        l * l + 6i64 * l
+    } else if l <= 31i64 {
+        (5i64 * l * l - 81i64 * l + 720i64) / 2i64
+    } else {
+        (9i64 * l * l - 325i64 * l + 4440i64) / 2i64
+    }
+}
+
+/// Returns exact total vanilla XP points from `(level, progress)` without upstream's `totalExperience` double-count bug.
+@budget(max_heap_allocs: 0)
+pub fn total_xp_points(level: i32, progress: f32) -> i64 {
+    if level < 0i32 {
+        return 0i64
+    }
+    let p: f64 = if !std.f32.is_finite(progress) || progress <= 0.0f32 {
+        0.0f64
+    } else if progress >= 1.0f32 {
+        0.999999f64
+    } else {
+        progress.to_f64()
+    }
+    let base: i64 = xp_at_level(level)
+    let span: i64 = xp_to_next_level(level)
+    let frac: i64 = std.f64.floor(p * span.to_f64() + 0.5f64).to_i64()
+    base + frac
+}
+
+/// Computes the exact XP-point delta needed to drop from `(level, progress)` to `(level - levels, progress)`
+/// (used only while `WorldWrite.player_add_xp_levels` is pending `FW-GAP-01`).
+@budget(max_heap_allocs: 0)
+pub fn xp_points_for_level_deduction(level: i32, progress: f32, levels: i32) -> Option<i32> {
+    if levels <= 0i32 {
+        return .Some(0i32)
+    }
+    if level < levels {
+        return .None
+    }
+    let cur: i64 = total_xp_points(level, progress)
+    let dst: i64 = total_xp_points(level - levels, progress)
+    let diff: i64 = cur - dst
+    if diff < 0i64 || diff > 2_147_483_647i64 {
+        return .None
+    }
+    .Some(diff.to_i32())
+}
+
+/// Evaluates all cooldown, dimension-blacklist, and cost preconditions without mutating state.
+@budget(max_heap_allocs: 0)
+pub fn evaluate_teleport_cost(
+    cfg: FwConfig,
+    snap: PlayerEconomySnapshot,
+    start_pos: marrow.Vec3d,
+    start_dim: str,
+    dest: WaystoneRecord,
+    source: TeleportSource,
+    take_cost: bool,
+) -> TeleportCheck {
+    if !snap.alive && source != .VoidTotem {
+        return .Denied { reason: .PlayerDead }
+    }
+    if source == .VoidTotem {
+        return .Allowed { cost: 0i32 }
+    }
+    if snap.cooldown_ticks > 0i32 {
+        return .Denied { reason: .Cooldown }
+    }
+    if !cfg.ignore_dimension_blacklists_if_same_dimension || start_dim != dest.dim_name {
+        if dimension_matches_blacklist(cfg.disable_teleportation_from_dimensions.view_of(), start_dim) {
+            return .Denied { reason: .BlacklistedSource }
+        }
+        if dimension_matches_blacklist(cfg.disable_teleportation_to_dimensions.view_of(), dest.dim_name) {
+            return .Denied { reason: .BlacklistedDestination }
+        }
+    }
+    if !take_cost || snap.free_mode || (source == .LocalVoid && cfg.free_local_void_teleport) {
+        return .Allowed { cost: 0i32 }
+    }
+    let .Some(amount) = compute_teleport_cost(
+        cfg.teleportation_cost,
+        start_pos,
+        dest.x,
+        dest.y,
+        dest.z,
+        start_dim,
+        dest.dim_name,
+    ) else {
+        return .Denied { reason: .InvalidCost }
+    }
+    if amount == 0i32 {
+        return .Allowed { cost: 0i32 }
+    }
+    match cfg.teleportation_cost.cost_type {
+        .None => .Allowed { cost: 0i32 },
+        .Health => {
+            let hp: f32 = snap.health + snap.absorption
+            if !std.f32.is_finite(hp) || hp <= amount.to_f32() {
+                .Denied { reason: .InsufficientHealth }
+            } else {
+                .Allowed { cost: amount }
+            }
+        },
+        .Hunger => {
+            let hs: f32 = snap.food.to_f32() + snap.saturation
+            let ex: f32 = if std.f32.is_finite(snap.exhaustion) { snap.exhaustion } else { 0.0f32 }
+            if !std.f32.is_finite(hs) || hs <= 10.0f32 || hs + ex / 4.0f32 <= amount.to_f32() {
+                .Denied { reason: .InsufficientHunger }
+            } else {
+                .Allowed { cost: amount }
+            }
+        },
+        .Experience => {
+            let total: i64 = total_xp_points(snap.xp_level, snap.xp_progress)
+            if total < amount.to_i64() {
+                .Denied { reason: .InsufficientXp }
+            } else {
+                .Allowed { cost: amount }
+            }
+        },
+        .Level => {
+            if snap.xp_level < amount {
+                .Denied { reason: .InsufficientLevel }
+            } else {
+                .Allowed { cost: amount }
+            }
+        },
+        .Item => {
+            if snap.cost_item_count < amount.to_i64() {
+                .Denied { reason: .InsufficientItem }
+            } else {
+                .Allowed { cost: amount }
+            }
+        },
+    }
+}
+
+/// Returns `true` when `player_pos` is within `WAYSTONE_REACH_SQ` (`64.0`) of waystone `w` in the same dimension.
+@budget(max_heap_allocs: 0)
+pub fn can_access_waystone(w: WaystoneRecord, player_dim: i32, player_pos: marrow.Vec3d) -> bool {
+    if w.dim != player_dim {
+        return false
+    }
+    if !std.f64.is_finite(player_pos.x) || !std.f64.is_finite(player_pos.y) || !std.f64.is_finite(player_pos.z) {
+        return false
+    }
+    let dx: f64 = player_pos.x - (w.x.to_f64() + 0.5f64)
+    let dy: f64 = player_pos.y - (w.y.to_f64() + 0.5f64)
+    let dz: f64 = player_pos.z - (w.z.to_f64() + 0.5f64)
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    std.f64.is_finite(d2) && d2 <= WAYSTONE_REACH_SQ
+}
+
+/// Returns `true` when `player_uuid` (with `perm_level`) may rename or revoke ownership of `w`.
+@budget(max_heap_allocs: 0)
+pub fn can_edit_waystone(w: WaystoneRecord, player_uuid: Uuid128, perm_level: u8) -> bool {
+    if perm_level >= 2u8 {
+        return true
+    }
+    !uuid_is_nil(w.owner) && !uuid_is_nil(player_uuid) && w.owner == player_uuid
+}
+
+/// Returns `true` when `player_uuid` (with `perm_level`) may toggle `w.is_global` under `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn can_toggle_global(cfg: FwConfig, w: WaystoneRecord, player_uuid: Uuid128, perm_level: u8) -> bool {
+    match cfg.global_mode_toggle_permission_levels {
+        .None => false,
+        .Anyone => true,
+        .Op => perm_level >= 2u8,
+        .Owner => !uuid_is_nil(w.owner) && !uuid_is_nil(player_uuid) && w.owner == player_uuid,
+    }
+}
+
+/// Returns `true` when `player_uuid` (with `perm_level`) may break `w` under `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn can_break_waystone(cfg: FwConfig, w: WaystoneRecord, player_uuid: Uuid128, perm_level: u8) -> bool {
+    if cfg.worldgen.unbreakable_generated_waystones && w.generated {
+        return false
+    }
+    match cfg.permission_level_for_breaking_waystones {
+        .Anyone => true,
+        .None => false,
+        .Op => perm_level >= 2u8,
+        .Owner => uuid_is_nil(w.owner) || (!uuid_is_nil(player_uuid) && w.owner == player_uuid),
+    }
+}
+
+/// Returns `true` when `player_uuid` (with `perm_level`) may redeem stored payment items from `w`.
+@budget(max_heap_allocs: 0)
+pub fn can_redeem_payments(cfg: FwConfig, w: WaystoneRecord, player_uuid: Uuid128, perm_level: u8) -> bool {
+    if perm_level >= 2u8 {
+        return true
+    }
+    cfg.can_owners_redeem_payments && !uuid_is_nil(w.owner) && !uuid_is_nil(player_uuid) && w.owner == player_uuid
+}
+
+/// Returns the exact upstream primary landing offset `(dx, dz, yaw)` in front of `facing`.
+@budget(max_heap_allocs: 0)
+pub fn primary_landing_offset(facing: Facing) -> (i32, i32, f32) {
+    match facing {
+        .North => (0i32, -1i32, 0.0f32),
+        .South => (0i32, 1i32, 180.0f32),
+        .East => (1i32, 0i32, 90.0f32),
+        .West => (-1i32, 0i32, 270.0f32),
+    }
+}
+
+/// Returns the exact upstream primary `LandingSpot` in front of `w`.
+@budget(max_heap_allocs: 0)
+pub fn primary_landing_spot(w: WaystoneRecord) -> LandingSpot {
+    let (dx, dz, yaw): (i32, i32, f32) = primary_landing_offset(w.facing)
+    LandingSpot {
+        pos: marrow.Vec3d {
+            x: (w.x + dx).to_f64() + 0.5f64
+            y: w.y.to_f64()
+            z: (w.z + dz).to_f64() + 0.5f64
+        }
+        yaw
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_cell_passable_safe(state: u32, facts: marrow.BlockFacts) -> bool {
+    if state == 0u32 {
+        return true
+    }
+    if state == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    if (facts.flags & marrow.BLOCK_KNOWN) == 0u32 {
+        return false
+    }
+    if (facts.flags & marrow.BLOCK_FLUID_LAVA) != 0u32 {
+        return false
+    }
+    facts.box_count == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_floor_safe(state: u32, facts: marrow.BlockFacts) -> bool {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    if (facts.flags & marrow.BLOCK_KNOWN) == 0u32 {
+        return false
+    }
+    if (facts.flags & marrow.BLOCK_FLUID_LAVA) != 0u32 {
+        return false
+    }
+    facts.box_count > 0u32
+}
+
+priv fn check_landing_column(dim: i32, bx: i32, by: i32, bz: i32) -> bool needs { marrow.WorldRead } {
+    if by <= -64i32 || by >= 319i32 {
+        return false
+    }
+    let s_floor: u32 = marrow.WorldRead.get_block(dim, bx, by - 1i32, bz)
+    let s_feet: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+    let s_head: u32 = marrow.WorldRead.get_block(dim, bx, by + 1i32, bz)
+    let states: [u32; 3] = [s_floor, s_feet, s_head]
+    let facts: [marrow.BlockFacts; 3] = [
+        marrow.block_facts_empty(),
+        marrow.block_facts_empty(),
+        marrow.block_facts_empty(),
+    ]
+    let got: u32 = marrow.WorldRead.block_facts(states, mut facts)
+    if got < 3u32 {
+        return false
+    }
+    is_floor_safe(s_floor, facts[0u64])
+        && is_cell_passable_safe(s_feet, facts[1u64])
+        && is_cell_passable_safe(s_head, facts[2u64])
+}
+
+/// Finds a safe 2-block-tall landing spot near `w`, preferring the exact upstream front-of-facing cell.
+/// When the destination chunk is unloaded (e.g. distant or cross-dimension teleport before chunk load),
+/// returns `primary_landing_spot(w)` when `allow_unloaded` is true.
+pub fn find_safe_landing(w: WaystoneRecord, allow_unloaded: bool) -> Option<LandingSpot> needs { marrow.WorldRead } {
+    let cx: i32 = w.x >> 4i32
+    let cz: i32 = w.z >> 4i32
+    if !marrow.WorldRead.is_loaded(w.dim, cx, cz) {
+        return if allow_unloaded { .Some(primary_landing_spot(w)) } else { .None }
+    }
+    let (pdx, pdz, pyaw): (i32, i32, f32) = primary_landing_offset(w.facing)
+    // Check primary front cell first, then remaining cardinals, then diagonals, across dy = 0, +1, -1.
+    let offsets: [(i32, i32, f32); 8] = [
+        (pdx, pdz, pyaw),
+        (0i32, -1i32, 0.0f32),
+        (0i32, 1i32, 180.0f32),
+        (1i32, 0i32, 90.0f32),
+        (-1i32, 0i32, 270.0f32),
+        (1i32, -1i32, 45.0f32),
+        (-1i32, -1i32, 315.0f32),
+        (1i32, 1i32, 135.0f32),
+    ]
+    let dys: [i32; 3] = [0i32, 1i32, -1i32]
+    let yi: u64 = 0u64
+    while yi < 3u64 {
+        let by: i32 = w.y + dys[yi]
+        let oi: u64 = 0u64
+        while oi < 8u64 {
+            let (dx, dz, yaw): (i32, i32, f32) = offsets[oi]
+            if oi == 0u64 || dx != pdx || dz != pdz {
+                let bx: i32 = w.x + dx
+                let bz: i32 = w.z + dz
+                if check_landing_column(w.dim, bx, by, bz) {
+                    return .Some(LandingSpot {
+                        pos: marrow.Vec3d {
+                            x: bx.to_f64() + 0.5f64
+                            y: by.to_f64()
+                            z: bz.to_f64() + 0.5f64
+                        }
+                        yaw
+                    })
+                }
+            }
+            oi += 1u64
+        }
+        // Fourth diagonal (-1, +1)
+        if check_landing_column(w.dim, w.x - 1i32, by, w.z + 1i32) {
+            return .Some(LandingSpot {
+                pos: marrow.Vec3d {
+                    x: (w.x - 1i32).to_f64() + 0.5f64
+                    y: by.to_f64()
+                    z: (w.z + 1i32).to_f64() + 0.5f64
+                }
+                yaw: 225.0f32
+            })
+        }
+        yi += 1u64
+    }
+    .None
+}
+
+/// Formats `ticks / 20.0` with up to 2 decimal places (matching upstream `DecimalFormat("#.##")`).
+pub fn format_cooldown_seconds(ticks: i32) -> str {
+    if ticks <= 0i32 {
+        return "0"
+    }
+    let hundredths: u64 = ticks.to_u64() * 5u64
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    if frac == 0u64 {
+        return "${whole}"
+    }
+    if frac % 10u64 == 0u64 {
+        return "${whole}.${frac / 10u64}"
+    }
+    if frac < 10u64 {
+        return "${whole}.0${frac}"
+    }
+    "${whole}.${frac}"
+}
+
+/// Returns a short English fallback message for `reason` (matching `en_us.json` `fwaystones.no_teleport.*`).
+@budget(max_heap_allocs: 0)
+pub fn deny_message(reason: TeleportDeny) -> str {
+    match reason {
+        .InvalidWaystone => "This Waystone does not exist",
+        .PlayerDead => "Cannot teleport while dead",
+        .Undiscovered => "You have not discovered this Waystone",
+        .InvalidSource => "Move closer to a Waystone or hold a teleport item",
+        .Cooldown => "You must rest before teleporting again",
+        .BlacklistedSource => "You are unable to travel from this dimension",
+        .BlacklistedDestination => "You are unable to travel to that dimension",
+        .InsufficientHealth => "You are too weak to travel",
+        .InsufficientHunger => "You are too hungry to travel",
+        .InsufficientXp => "You lack the required XP to travel",
+        .InsufficientLevel => "You lack the required XP to travel",
+        .InsufficientItem => "You lack the required items to travel",
+        .InvalidCost => "Invalid teleportation cost",
+        .UnsafeLanding => "Destination Waystone is obstructed or unsafe",
+        .CostDeductionUnavailable => "Teleport cost deduction unavailable on this runtime",
+        .TeleportFailed => "Teleport failed",
+    }
+}

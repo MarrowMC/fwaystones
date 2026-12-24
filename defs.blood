@@ -1,0 +1,280 @@
+namespace fwaystones
+
+// Declarative `MCNT` content registration harvested by `marrow fuse --compile`
+// via `register_content(mut pack: content.ContentPackBuilder)`.
+//
+// Registers all 9 waystone block variants, exact `MSH2` lower (3-box) and upper
+// (11-box) voxel shape definitions, `TBL_STATE_PROP` / `MBSP` custom state
+// properties (`half`, `mossy`, `generated`), all 9 block items, all 7 standalone
+// items, and the `fwaystones:waystones` creative tab linked strictly by `id_hash`.
+
+/// Default waystone block hardness matching upstream `FWConfigModel.waystone_block_hardness`.
+pub const DEFAULT_WAYSTONE_HARDNESS: f32 = 4.0f32
+
+/// Waystone blast resistance matching upstream `BlockRegistry` (`3600000`).
+pub const WAYSTONE_BLAST_RESISTANCE: f32 = 3_600_000.0f32
+
+/// Map color approximating vanilla `MapColor.STONE` (`#707070`).
+pub const WAYSTONE_MAP_COLOR: u32 = 0x7070_70FFu32
+
+/// Returns the exact 3-box lower-half `VoxelShape` (`VOXEL_SHAPE_BOTTOM` in upstream `WaystoneBlock`).
+pub fn waystone_bottom_boxes() -> [content.QuarterBox; 3] {
+    [
+        content.QuarterBox.from_pixels(1i16, 0i16, 1i16, 15i16, 2i16, 15i16),
+        content.QuarterBox.from_pixels(2i16, 2i16, 2i16, 14i16, 5i16, 14i16),
+        content.QuarterBox.from_pixels(3i16, 5i16, 3i16, 13i16, 16i16, 13i16),
+    ]
+}
+
+/// Returns the exact 11-box upper-half `VoxelShape` (`VOXEL_SHAPE_TOP` in upstream `WaystoneBlock`).
+pub fn waystone_top_boxes() -> [content.QuarterBox; 11] {
+    [
+        content.QuarterBox.from_pixels(3i16, 0i16, 3i16, 13i16, 1i16, 13i16),
+        content.QuarterBox.from_pixels(2i16, 1i16, 2i16, 14i16, 5i16, 14i16),
+        content.QuarterBox.from_pixels(3i16, 5i16, 3i16, 13i16, 7i16, 13i16),
+        content.QuarterBox.from_pixels(7i16, 5i16, 1i16, 9i16, 8i16, 3i16),
+        content.QuarterBox.from_pixels(7i16, 7i16, 3i16, 9i16, 10i16, 4i16),
+        content.QuarterBox.from_pixels(1i16, 5i16, 7i16, 3i16, 8i16, 9i16),
+        content.QuarterBox.from_pixels(3i16, 7i16, 7i16, 4i16, 10i16, 9i16),
+        content.QuarterBox.from_pixels(7i16, 5i16, 13i16, 9i16, 8i16, 15i16),
+        content.QuarterBox.from_pixels(7i16, 7i16, 12i16, 9i16, 10i16, 13i16),
+        content.QuarterBox.from_pixels(13i16, 5i16, 7i16, 15i16, 8i16, 9i16),
+        content.QuarterBox.from_pixels(12i16, 7i16, 7i16, 13i16, 10i16, 9i16),
+    ]
+}
+
+/// Returns the bounding `BlockShapeBox` for the lower half (`1,0,1..15,16,15`).
+@budget(max_heap_allocs: 0)
+pub fn waystone_bounds_box() -> content.BlockShapeBox {
+    content.BlockShapeBox {
+        min_x: 1u8
+        min_y: 0u8
+        min_z: 1u8
+        max_x: 15u8
+        max_y: 16u8
+        max_z: 15u8
+    }
+}
+
+priv fn fwd_block_def(ordinal: u32) -> content.BlockDef {
+    // Non-tickless so `Mc264Adapter.buildBlockProperties` sets `PushReaction.IMMOVEABLE`,
+    // matching upstream `BaseEntityBlock` (pistons cannot push block-entity waystones).
+    let flags: u32 = content.BLK_REQUIRES_TOOL
+        | content.BLK_WATERLOGGABLE
+        | content.BLK_SUB_BOX_SHAPE
+    let state_bits: u16 = content.STATE_FACING
+        | content.STATE_WATERLOGGED
+        | content.STATE_ACTIVE
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: DEFAULT_WAYSTONE_HARDNESS
+        blast_res: WAYSTONE_BLAST_RESISTANCE
+        light_level: 0u8
+        min_tool_tier: 2u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_CUTOUT
+        flags
+        state_bits
+        model_id: ordinal
+        loot_table_id: 0u32
+        map_color: WAYSTONE_MAP_COLOR
+    }
+}
+
+priv fn fwd_block_item_def(ordinal: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 64u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_BLOCK_ITEM
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: ordinal
+        model_id: ordinal
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+priv fn fwd_item_def(max_stack: u16, flags: u32, model_id: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags
+        block_id: 0u32
+        model_id
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+priv fn fwd_set_shape_all_channels(
+    mut pack: content.ContentPackBuilder,
+    path: str,
+    state_key: u16,
+    boxes: [content.QuarterBox],
+) {
+    let _: bool = pack.set_block_shape_msh2(FW_NS, path, state_key, boxes)
+    let _: bool = pack.set_block_shape_msh2_channel(FW_NS, path, state_key, content.MSH2_CH_COLLISION, boxes)
+    let _: bool = pack.set_block_shape_msh2_channel(FW_NS, path, state_key, content.MSH2_CH_RAYCAST, boxes)
+}
+
+/// Registers all `fwaystones` blocks, state properties, shapes, items, and creative tab into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // Declare the 3 custom blockstate properties beyond built-in `STATE_FACING`,
+    // `STATE_WATERLOGGED`, and `STATE_ACTIVE` (wired on host once FW-GAP-02 lands).
+    pack.add_state_prop(
+        FW_NS,
+        "half",
+        "lower,upper",
+        content.StatePropSpec {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            values_off: 0u32
+            values_len: 0u32
+            kind: content.PROP_ENUM
+            bit_width: 1u8
+            value_count: 2u16
+            min_val: 0i16
+            default_val: 0u16
+        },
+    )
+    pack.add_state_prop(
+        FW_NS,
+        "mossy",
+        "",
+        content.StatePropSpec {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            values_off: 0u32
+            values_len: 0u32
+            kind: content.PROP_BOOL
+            bit_width: 1u8
+            value_count: 2u16
+            min_val: 0i16
+            default_val: 0u16
+        },
+    )
+    pack.add_state_prop(
+        FW_NS,
+        "generated",
+        "",
+        content.StatePropSpec {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            values_off: 0u32
+            values_len: 0u32
+            kind: content.PROP_BOOL
+            bit_width: 1u8
+            value_count: 2u16
+            min_val: 0i16
+            default_val: 0u16
+        },
+    )
+    let prop_hashes: [u64; 3] = [
+        content.id_hash(FW_NS, "half"),
+        content.id_hash(FW_NS, "mossy"),
+        content.id_hash(FW_NS, "generated"),
+    ]
+
+    let bot_boxes: [content.QuarterBox; 3] = waystone_bottom_boxes()
+    let top_boxes: [content.QuarterBox; 11] = waystone_top_boxes()
+    let bounds: content.BlockShapeBox = waystone_bounds_box()
+    let vars: [WaystoneVariant; 9] = all_variants()
+
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let path: str = variant_path(vars[i])
+        let ord: u32 = (i + 1u64).to_u32()
+        pack.add_block_with_shape(FW_NS, path, fwd_block_def(ord), bounds)
+        let _: bool = pack.set_block_state_props(FW_NS, path, prop_hashes)
+        // Default shape is the exact 3-box lower half.
+        fwd_set_shape_all_channels(mut pack, path, content.MSH2_STATE_DEFAULT, bot_boxes)
+        // Also populate `facing(3) | active(1) | half(1)` keys (0..=31, within `MSH2_MAX_STATE_KEY = 63`)
+        // for `half=lower` (bit 4 = 0) and `half=upper` (bit 4 = 1). Full `mossy`/`generated`
+        // state-key expansion waits on FW-GAP-02 raising `MSH2_MAX_STATE_KEY` or skipping non-shape props.
+        let dir: u16 = 2u16
+        while dir <= 5u16 {
+            let act: u16 = 0u16
+            while act <= 1u16 {
+                let low_key: u16 = dir | (act << 3u16)
+                let hi_key: u16 = low_key | (1u16 << 4u16)
+                fwd_set_shape_all_channels(mut pack, path, low_key, bot_boxes)
+                fwd_set_shape_all_channels(mut pack, path, hi_key, top_boxes)
+                act += 1u16
+            }
+            dir += 1u16
+        }
+        pack.add_item_in_tab(FW_NS, path, fwd_block_item_def(ord), FW_NS, CREATIVE_TAB_PATH)
+        i += 1u64
+    }
+
+    // 7 standalone items with exact upstream stack limits and `fireResistant()` flags.
+    pack.add_item_in_tab(FW_NS, "pocket_wormhole", fwd_item_def(1u16, content.ITEM_FIREPROOF, 10u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "abyss_watcher", fwd_item_def(4u16, content.ITEM_FIREPROOF, 11u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "waystone_scroll", fwd_item_def(1u16, 0u32, 12u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "local_void", fwd_item_def(1u16, 0u32, 13u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "void_totem", fwd_item_def(1u16, 0u32, 14u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "scroll_of_infinite_knowledge", fwd_item_def(1u16, content.ITEM_FIREPROOF, 15u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "waystone_debugger", fwd_item_def(1u16, content.ITEM_FIREPROOF, 16u32), FW_NS, CREATIVE_TAB_PATH)
+
+    // Creative tab linked to `fwaystones:waystone` by `id_hash` (safe in multi-mod packs).
+    pack.add_creative_tab_with_icon(
+        FW_NS,
+        CREATIVE_TAB_PATH,
+        CREATIVE_TAB_TITLE_KEY,
+        content.CreativeTabDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            title_off: 0u32
+            title_len: 0u32
+            icon_item_id: content.CREATIVE_TAB_ICON_NONE
+            sort_order: 0u16
+            flags: 0u16
+        },
+        FW_NS,
+        "waystone",
+    )
+}
+
+/// Builds and returns the standalone BLAKE3-sealed `MCNT` content pack bytes for testing.
+pub fn build_content_defs() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    content.ContentPackBuilder.finish(move b)
+}

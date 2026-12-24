@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "minecraft:totem_of_undying",
+    "fwaystones:local_void"
+  ],
+  "result": {
+    "id": "fwaystones:void_totem",
+    "count": 1
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " # ",
+    "PSP",
+    " P "
+  ],
+  "key": {
+    "P": "minecraft:blaze_powder",
+    "S": "minecraft:nether_star",
+    "#": "fwaystones:abyss_watcher"
+  },
+  "result": {
+    "id": "fwaystones:pocket_wormhole",
+    "count": 1
+  }
+}

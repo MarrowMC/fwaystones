@@ -1,0 +1,989 @@
+namespace fwaystones
+
+// Fail-closed, bounded, versioned binary codecs for:
+// 1. World save blob (`FWWS` v1) and `MCP1` meta-table save blob (`FWMT` v1),
+//    both protected by an `xxh64` trailing digest.
+// 2. `MCP1` item component patches (`bound_waystone`, `waystones`, `waystone_data`).
+// 3. `NetC2s` and `NetS2c` wire packets (strict bounds, UTF-8 validation, zero traps).
+
+/// Magic word `"FWWS"` (little-endian) for the world save blob.
+pub const SAVE_WORLD_MAGIC: u32 = 0x5357_5746u32
+/// Current world save blob format version.
+pub const SAVE_WORLD_VERSION: u16 = 1u16
+/// Maximum accepted world save blob size (`16 MiB`).
+pub const SAVE_WORLD_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Magic word `"FWMT"` (little-endian) for the `MCP1` meta-table save blob.
+pub const SAVE_META_MAGIC: u32 = 0x544D_5746u32
+/// Current meta-table save blob format version.
+pub const SAVE_META_VERSION: u16 = 1u16
+/// Maximum accepted meta-table save blob size (`8 MiB`).
+pub const SAVE_META_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+/// Maximum number of persisted `MCP1` meta entries.
+pub const SAVE_META_MAX_ENTRIES: u64 = 4096u64
+
+/// Maximum accepted C2S packet byte length.
+pub const NET_C2S_MAX_BYTES: u64 = 256u64
+/// Maximum accepted S2C packet byte length (fits comfortably inside Marrow's 64 KiB packet frame).
+pub const NET_S2C_MAX_BYTES: u64 = 60_000u64
+/// Wire protocol version tag placed in byte 0 of every `fwaystones` packet.
+pub const NET_PROTO_VERSION: u8 = 1u8
+
+/// C2S opcode: forget waystone.
+pub const C2S_OP_FORGET: u8 = 1u8
+/// C2S opcode: revoke waystone owner.
+pub const C2S_OP_REMOVE_OWNER: u8 = 2u8
+/// C2S opcode: rename waystone.
+pub const C2S_OP_RENAME: u8 = 3u8
+/// C2S opcode: request full sync.
+pub const C2S_OP_REQUEST_SYNC: u8 = 4u8
+/// C2S opcode: sync client UI preferences only.
+pub const C2S_OP_SYNC_PREFS: u8 = 5u8
+/// C2S opcode: request teleport.
+pub const C2S_OP_TELEPORT: u8 = 6u8
+/// C2S opcode: toggle global flag.
+pub const C2S_OP_TOGGLE_GLOBAL: u8 = 7u8
+/// C2S opcode: close open screen.
+pub const C2S_OP_CLOSE_SCREEN: u8 = 8u8
+
+/// S2C opcode: sync waystone list.
+pub const S2C_OP_SYNC_WAYSTONES: u8 = 1u8
+/// S2C opcode: sync local player data.
+pub const S2C_OP_SYNC_PLAYER: u8 = 2u8
+/// S2C opcode: open a waystone screen.
+pub const S2C_OP_OPEN_SCREEN: u8 = 3u8
+/// S2C opcode: trigger Void Totem revive feedback.
+pub const S2C_OP_VOID_REVIVE: u8 = 4u8
+/// S2C opcode: deliver status notice.
+pub const S2C_OP_NOTIFY: u8 = 5u8
+/// S2C opcode: sync server-authoritative cost config.
+pub const S2C_OP_SYNC_CONFIG: u8 = 6u8
+/// S2C opcode: close open screen.
+pub const S2C_OP_CLOSE_SCREEN: u8 = 7u8
+
+/// Decoded client-to-server packet.
+@derive(Eq)
+pub enum C2sPacket {
+    /// Request to forget a non-global waystone.
+    Forget { pub id: WaystoneId }
+    /// Request to revoke ownership of a waystone (server checks real owner/OP).
+    RemoveOwner { pub id: WaystoneId }
+    /// Request to rename a waystone (server checks real owner/OP and sanitizes name).
+    Rename { pub id: WaystoneId, pub name: str }
+    /// Request a full waystone + player + config sync.
+    RequestSync
+    /// Sync client UI preferences ONLY (never discovered list or cooldown).
+    SyncPrefs { pub prefs: PlayerPrefs }
+    /// Request teleport to `target` from `source` (with `source_id` when `source == .Waystone`).
+    Teleport { pub target: WaystoneId, pub source: TeleportSource, pub source_id: WaystoneId }
+    /// Request to toggle `is_global` on a waystone (server checks config permission + real owner/OP).
+    ToggleGlobal { pub id: WaystoneId }
+    /// Notify server that the player closed their open `fwaystones` screen.
+    CloseScreen
+}
+
+/// Active screen kind communicated in `S2cPacket.OpenScreen`.
+@derive(Copy, Eq)
+pub enum ScreenKind {
+    /// No screen open.
+    None
+    /// Physical waystone block screen (list + config page).
+    Waystone
+    /// Pocket Wormhole portable screen.
+    PocketWormhole
+    /// Abyss Watcher single-use portable screen.
+    AbyssWatcher
+}
+
+/// Converts `ScreenKind` to a wire byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn screen_kind_to_u8(k: ScreenKind) -> u8 {
+    match k {
+        .None => 0u8,
+        .Waystone => 1u8,
+        .PocketWormhole => 2u8,
+        .AbyssWatcher => 3u8,
+    }
+}
+
+/// Converts a wire byte (`0..=3`) to `ScreenKind`.
+@budget(max_heap_allocs: 0)
+pub fn screen_kind_from_u8(raw: u8) -> Option<ScreenKind> {
+    match raw {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Waystone),
+        2u8 => .Some(.PocketWormhole),
+        3u8 => .Some(.AbyssWatcher),
+        _ => .None,
+    }
+}
+
+/// Decoded server-to-client packet.
+@derive(Eq)
+pub enum S2cPacket {
+    /// Snapshot of visible waystone metadata (replaces client cache).
+    SyncWaystones { pub waystones: Vec<WaystoneRecord> }
+    /// Snapshot of the local player's discovered waystones, prefs, and cooldown.
+    SyncPlayer { pub data: PlayerWaystoneData }
+    /// Instructs the client to display `kind` (for `waystone_id` when `kind == .Waystone`).
+    OpenScreen { pub kind: ScreenKind, pub waystone_id: WaystoneId, pub can_edit: bool, pub can_toggle_global: bool }
+    /// Triggers client Void Totem revive feedback.
+    VoidRevive
+    /// Short status notice for the local player (overlay flag preserved for `FW-GAP-06`).
+    Notify { pub overlay: bool, pub text: str }
+    /// Server-authoritative cost & display config sync (`@Sync(OVERRIDE_CLIENT)`).
+    SyncConfig {
+        pub cost_type: CostType
+        pub cost_item: str
+        pub base_cost: i32
+        pub cost_per_block: f32
+        pub cost_mult_dim: f32
+        pub global_perm: PermissionLevel
+    }
+    /// Instructs the client to close any open `fwaystones` screen.
+    CloseScreen
+}
+
+/// Stored waystone data preserved on a sneak-broken waystone `ItemStack`.
+@derive(Eq)
+pub struct StoredWaystoneItemData {
+    /// Saved display name.
+    pub name: str
+    /// Saved global flag.
+    pub is_global: bool
+    /// Saved 24-bit RGB color.
+    pub color: u32
+    /// Saved owner UUID (`uuid_nil()` if unowned).
+    pub owner: Uuid128
+    /// Saved owner display name.
+    pub owner_name: str
+    /// Saved unredeemed item payments.
+    pub payments: Vec<PaymentEntry>
+}
+
+// ---------------------------------------------------------------------------
+// Low-level bounded cursor helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_i32_le(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn push_str_u16(mut b: std.bytes.Bytes, s: str) {
+    let n: u64 = if s.len() > 65535u64 { 65535u64 } else { s.len() }
+    b.push_u16_le(n.to_u16())
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    b.push_bytes(raw[0u64..n])
+}
+
+priv fn read_u8(raw: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= raw.len() { return .None }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    .Some(v)
+}
+
+priv fn read_u16(raw: [u8], mut pos: u64) -> Option<u16> {
+    if raw.len() - pos < 2u64 { return .None }
+    let v: u16 = wire.get_u16_le(raw, pos)
+    pos += 2u64
+    .Some(v)
+}
+
+priv fn read_u32(raw: [u8], mut pos: u64) -> Option<u32> {
+    if raw.len() - pos < 4u64 { return .None }
+    let v: u32 = wire.get_u32_le(raw, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn read_i32(raw: [u8], mut pos: u64) -> Option<i32> {
+    if raw.len() - pos < 4u64 { return .None }
+    let v: i32 = wire.get_i32_le(raw, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn read_u64(raw: [u8], mut pos: u64) -> Option<u64> {
+    if raw.len() - pos < 8u64 { return .None }
+    let v: u64 = wire.get_u64_le(raw, pos)
+    pos += 8u64
+    .Some(v)
+}
+
+priv fn read_id(raw: [u8], mut pos: u64) -> Option<WaystoneId> {
+    if raw.len() - pos < 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[pos + i]
+        i += 1u64
+    }
+    pos += 32u64
+    .Some(WaystoneId { bytes: out })
+}
+
+priv fn read_str_u16(raw: [u8], mut pos: u64, max_bytes: u64) -> Option<str> {
+    let .Some(len16) = read_u16(raw, mut pos) else { return .None }
+    let n: u64 = len16.to_u64()
+    if n > max_bytes || raw.len() - pos < n {
+        return .None
+    }
+    let slice: [u8] = raw[pos..pos + n]
+    let s: Option<str> = try { .Some(std.text.from_utf8_slice(slice)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(val) = s else { return .None }
+    pos += n
+    .Some(move val)
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn encode_waystone_rec(mut b: std.bytes.Bytes, w: WaystoneRecord, include_payments: bool) {
+    b.push_bytes(w.id.bytes)
+    push_i32_le(mut b, w.dim)
+    push_i32_le(mut b, w.x)
+    push_i32_le(mut b, w.y)
+    push_i32_le(mut b, w.z)
+    b.push_byte(variant_to_u8(w.variant))
+    b.push_byte(facing_to_u8(w.facing))
+    let flags: u8 = (if w.is_global { 1u8 } else { 0u8 })
+        | (if w.mossy { 2u8 } else { 0u8 })
+        | (if w.generated { 4u8 } else { 0u8 })
+        | (if w.waterlogged_lower { 8u8 } else { 0u8 })
+        | (if w.waterlogged_upper { 16u8 } else { 0u8 })
+    b.push_byte(flags)
+    b.push_u32_le(w.color & 0x00FF_FFFFu32)
+    b.push_u64_le(w.owner.hi)
+    b.push_u64_le(w.owner.lo)
+    push_str_u16(mut b, w.name)
+    push_str_u16(mut b, w.dim_name)
+    push_str_u16(mut b, w.owner_name)
+    if include_payments {
+        let pn: u64 = if w.payments.len() > MAX_PAYMENT_ENTRIES { MAX_PAYMENT_ENTRIES } else { w.payments.len() }
+        b.push_u16_le(pn.to_u16())
+        let i: u64 = 0u64
+        while i < pn {
+            b.push_u64_le(w.payments[i].item_hash)
+            b.push_u32_le(w.payments[i].count)
+            i += 1u64
+        }
+    }
+}
+
+priv fn decode_waystone_rec(raw: [u8], mut pos: u64, include_payments: bool) -> Option<WaystoneRecord> {
+    let .Some(id) = read_id(raw, mut pos) else { return .None }
+    let .Some(dim) = read_i32(raw, mut pos) else { return .None }
+    let .Some(x) = read_i32(raw, mut pos) else { return .None }
+    let .Some(y) = read_i32(raw, mut pos) else { return .None }
+    let .Some(z) = read_i32(raw, mut pos) else { return .None }
+    let .Some(v_raw) = read_u8(raw, mut pos) else { return .None }
+    let .Some(variant) = variant_from_u8(v_raw) else { return .None }
+    let .Some(f_raw) = read_u8(raw, mut pos) else { return .None }
+    let .Some(facing) = facing_from_u8(f_raw) else { return .None }
+    let .Some(flags) = read_u8(raw, mut pos) else { return .None }
+    if (flags & 0xE0u8) != 0u8 {
+        return .None
+    }
+    let .Some(color) = read_u32(raw, mut pos) else { return .None }
+    let .Some(ohi) = read_u64(raw, mut pos) else { return .None }
+    let .Some(olo) = read_u64(raw, mut pos) else { return .None }
+    let .Some(name) = read_str_u16(raw, mut pos, MAX_WAYSTONE_NAME_BYTES) else { return .None }
+    let .Some(dim_name) = read_str_u16(raw, mut pos, MAX_DIM_NAME_BYTES) else { return .None }
+    let .Some(owner_name) = read_str_u16(raw, mut pos, MAX_OWNER_NAME_BYTES) else { return .None }
+    if dim_name.is_empty() || has_control_char(name) || has_control_char(dim_name) || has_control_char(owner_name) {
+        return .None
+    }
+    let payments: Vec<PaymentEntry> = Vec.new<PaymentEntry>()
+    if include_payments {
+        let .Some(pn16) = read_u16(raw, mut pos) else { return .None }
+        let pn: u64 = pn16.to_u64()
+        if pn > MAX_PAYMENT_ENTRIES || raw.len() - pos < pn * 12u64 {
+            return .None
+        }
+        let i: u64 = 0u64
+        while i < pn {
+            let .Some(ih) = read_u64(raw, mut pos) else { return .None }
+            let .Some(cnt) = read_u32(raw, mut pos) else { return .None }
+            if ih == 0u64 || cnt == 0u32 || cnt > 0x7FFF_FFFFu32 {
+                return .None
+            }
+            payments.push(PaymentEntry { item_hash: ih, count: cnt })
+            i += 1u64
+        }
+    }
+    let expected_id: WaystoneId = create_waystone_id(dim_name, x, y, z)
+    if !waystone_id_eq(id, expected_id) {
+        return .None
+    }
+    .Some(WaystoneRecord {
+        id
+        name: move name
+        dim
+        dim_name: move dim_name
+        x
+        y
+        z
+        variant
+        facing
+        is_global: (flags & 1u8) != 0u8
+        mossy: (flags & 2u8) != 0u8
+        generated: (flags & 4u8) != 0u8
+        waterlogged_lower: (flags & 8u8) != 0u8
+        waterlogged_upper: (flags & 16u8) != 0u8
+        owner: Uuid128 { hi: ohi, lo: olo }
+        owner_name: move owner_name
+        color: color & 0x00FF_FFFFu32
+        payments: move payments
+        looking_rot_r: 0.0f32
+        turning_speed_r: 2.0f32
+        tick_delta: 0u16
+    })
+}
+
+priv fn encode_prefs_byte(p: PlayerPrefs) -> u8 {
+    (if p.view_discovered { 1u8 } else { 0u8 })
+        | (if p.view_global { 2u8 } else { 0u8 })
+        | (if p.autofocus_fields { 4u8 } else { 0u8 })
+        | (search_type_to_u8(p.search_type) << 3u8)
+}
+
+priv fn decode_prefs_byte(raw: u8) -> Option<PlayerPrefs> {
+    if (raw & 0xE0u8) != 0u8 {
+        return .None
+    }
+    let .Some(st) = search_type_from_u8((raw >> 3u8) & 0x03u8) else {
+        return .None
+    }
+    .Some(PlayerPrefs {
+        view_discovered: (raw & 1u8) != 0u8
+        view_global: (raw & 2u8) != 0u8
+        autofocus_fields: (raw & 4u8) != 0u8
+        search_type: st
+    })
+}
+
+priv fn encode_player_data(mut b: std.bytes.Bytes, p: PlayerWaystoneData) {
+    b.push_u64_le(p.uuid.hi)
+    b.push_u64_le(p.uuid.lo)
+    b.push_byte(encode_prefs_byte(p.prefs))
+    let cd: i32 = if p.teleport_cooldown < 0i32 { 0i32 } else { p.teleport_cooldown }
+    push_i32_le(mut b, cd)
+    let dn: u64 = if p.discovered.len() > MAX_WAYSTONES { MAX_WAYSTONES } else { p.discovered.len() }
+    b.push_u32_le(dn.to_u32())
+    let i: u64 = 0u64
+    while i < dn {
+        b.push_bytes(p.discovered[i].bytes)
+        i += 1u64
+    }
+}
+
+priv fn decode_player_data(raw: [u8], mut pos: u64) -> Option<PlayerWaystoneData> {
+    let .Some(hi) = read_u64(raw, mut pos) else { return .None }
+    let .Some(lo) = read_u64(raw, mut pos) else { return .None }
+    let .Some(pb) = read_u8(raw, mut pos) else { return .None }
+    let .Some(prefs) = decode_prefs_byte(pb) else { return .None }
+    let .Some(cd) = read_i32(raw, mut pos) else { return .None }
+    if cd < 0i32 || cd > 720_000i32 {
+        return .None
+    }
+    let .Some(dn32) = read_u32(raw, mut pos) else { return .None }
+    let dn: u64 = dn32.to_u64()
+    if dn > MAX_WAYSTONES || (raw.len() - pos) / 32u64 < dn {
+        return .None
+    }
+    let out: PlayerWaystoneData = PlayerWaystoneData {
+        uuid: Uuid128 { hi, lo }
+        discovered: Vec.with_capacity<WaystoneId>(dn)
+        prefs
+        teleport_cooldown: cd
+    }
+    let i: u64 = 0u64
+    while i < dn {
+        let .Some(id) = read_id(raw, mut pos) else { return .None }
+        let _: bool = player_add_discovered(mut out, id)
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// World save (`FWWS` v1) & meta-table save (`FWMT` v1)
+// ---------------------------------------------------------------------------
+
+/// Encodes `store` into a checksummed `FWWS` v1 world save blob.
+pub fn encode_world_save(store: WaystoneStore) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(SAVE_WORLD_MAGIC)
+    b.push_u16_le(SAVE_WORLD_VERSION)
+    b.push_u16_le(0u16)
+    let wn: u64 = if store.waystones.len() > MAX_WAYSTONES { MAX_WAYSTONES } else { store.waystones.len() }
+    let pn: u64 = if store.players.len() > MAX_PLAYERS { MAX_PLAYERS } else { store.players.len() }
+    b.push_u32_le(wn.to_u32())
+    b.push_u32_le(pn.to_u32())
+    let i: u64 = 0u64
+    while i < wn {
+        encode_waystone_rec(mut b, store.waystones[i], true)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < pn {
+        encode_player_data(mut b, store.players[j])
+        j += 1u64
+    }
+    let digest: u64 = std.hash.xxh64(b.view_of(), 0u64)
+    b.push_u64_le(digest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and strictly validates a checksummed `FWWS` v1 world save blob (fails closed on any corruption).
+pub fn decode_world_save(raw: [u8]) -> Option<WaystoneStore> {
+    if raw.len() < 24u64 || raw.len() > SAVE_WORLD_MAX_BYTES {
+        return .None
+    }
+    let body_len: u64 = raw.len() - 8u64
+    let want_digest: u64 = wire.get_u64_le(raw, body_len)
+    let body: [u8] = raw[0u64..body_len]
+    if std.hash.xxh64(body, 0u64) != want_digest {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(magic) = read_u32(body, mut pos) else { return .None }
+    let .Some(ver) = read_u16(body, mut pos) else { return .None }
+    let .Some(flags) = read_u16(body, mut pos) else { return .None }
+    if magic != SAVE_WORLD_MAGIC || ver != SAVE_WORLD_VERSION || flags != 0u16 {
+        return .None
+    }
+    let .Some(wn32) = read_u32(body, mut pos) else { return .None }
+    let .Some(pn32) = read_u32(body, mut pos) else { return .None }
+    let wn: u64 = wn32.to_u64()
+    let pn: u64 = pn32.to_u64()
+    if wn > MAX_WAYSTONES || pn > MAX_PLAYERS {
+        return .None
+    }
+    // Minimum encoded size per waystone is 79 bytes; per player is 25 bytes.
+    if (body.len() - pos) / 79u64 < wn {
+        return .None
+    }
+    let store: WaystoneStore = WaystoneStore.new()
+    let i: u64 = 0u64
+    while i < wn {
+        let .Some(rec) = decode_waystone_rec(body, mut pos, true) else { return .None }
+        let _: bool = store_upsert_waystone(mut store, move rec)
+        i += 1u64
+    }
+    if (body.len() - pos) / 25u64 < pn {
+        return .None
+    }
+    let j: u64 = 0u64
+    while j < pn {
+        let .Some(pd) = decode_player_data(body, mut pos) else { return .None }
+        if !uuid_is_nil(pd.uuid) && (store_find_player(store, pd.uuid) is .None) {
+            store.players.push(move pd)
+        }
+        j += 1u64
+    }
+    if pos != body.len() {
+        return .None
+    }
+    let pi: u64 = 0u64
+    while pi < store.players.len() {
+        store_prune_player(mut store, pi)
+        pi += 1u64
+    }
+    .Some(move store)
+}
+
+/// Encodes all live Blood-range entries of `meta` into a checksummed `FWMT` v1 blob.
+pub fn encode_meta_save(meta: component.ComponentInternTable) -> Vec<u8> {
+    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(meta)
+    let count: u64 = if ids.len() > SAVE_META_MAX_ENTRIES { SAVE_META_MAX_ENTRIES } else { ids.len() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(SAVE_META_MAGIC)
+    b.push_u16_le(SAVE_META_VERSION)
+    b.push_u16_le(0u16)
+    let kept: Vec<u32> = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let mid: u32 = ids[i]
+        if mid >= component.BLOOD_META_ID_MIN && mid <= component.BLOOD_META_ID_MAX {
+            if component.ComponentInternTable.lookup_by_id(meta, mid) is .Some(raw) {
+                if raw.len() > 0u64 && raw.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+                    kept.push(mid)
+                }
+            }
+        }
+        i += 1u64
+    }
+    b.push_u32_le(kept.len().to_u32())
+    let k: u64 = 0u64
+    while k < kept.len() {
+        let mid: u32 = kept[k]
+        if component.ComponentInternTable.lookup_by_id(meta, mid) is .Some(raw) {
+            b.push_u32_le(mid)
+            b.push_u32_le(raw.len().to_u32())
+            b.push_bytes(raw)
+        }
+        k += 1u64
+    }
+    let digest: u64 = std.hash.xxh64(b.view_of(), 0u64)
+    b.push_u64_le(digest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and validates a checksummed `FWMT` v1 `MCP1` meta-table blob.
+pub fn decode_meta_save(raw: [u8]) -> Option<component.ComponentInternTable> {
+    if raw.len() < 20u64 || raw.len() > SAVE_META_MAX_BYTES {
+        return .None
+    }
+    let body_len: u64 = raw.len() - 8u64
+    let want: u64 = wire.get_u64_le(raw, body_len)
+    let body: [u8] = raw[0u64..body_len]
+    if std.hash.xxh64(body, 0u64) != want {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(magic) = read_u32(body, mut pos) else { return .None }
+    let .Some(ver) = read_u16(body, mut pos) else { return .None }
+    let .Some(flags) = read_u16(body, mut pos) else { return .None }
+    if magic != SAVE_META_MAGIC || ver != SAVE_META_VERSION || flags != 0u16 {
+        return .None
+    }
+    let .Some(cnt32) = read_u32(body, mut pos) else { return .None }
+    let cnt: u64 = cnt32.to_u64()
+    if cnt > SAVE_META_MAX_ENTRIES || (body.len() - pos) / 8u64 < cnt {
+        return .None
+    }
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let i: u64 = 0u64
+    while i < cnt {
+        let .Some(mid) = read_u32(body, mut pos) else { return .None }
+        let .Some(plen32) = read_u32(body, mut pos) else { return .None }
+        let plen: u64 = plen32.to_u64()
+        if mid < component.BLOOD_META_ID_MIN
+            || mid > component.BLOOD_META_ID_MAX
+            || plen == 0u64
+            || plen > marrow.CMD_COMPONENT_INTERN_MAX_BYTES
+            || body.len() - pos < plen
+        {
+            return .None
+        }
+        let slice: [u8] = body[pos..pos + plen]
+        if !component.is_valid_canonical_patch(slice) || component.is_empty_canonical_patch(slice) {
+            return .None
+        }
+        if !component.ComponentInternTable.insert_with_id(mut tbl, mid, slice) {
+            return .None
+        }
+        pos += plen
+        i += 1u64
+    }
+    if pos != body.len() {
+        return .None
+    }
+    .Some(move tbl)
+}
+
+// ---------------------------------------------------------------------------
+// `MCP1` item component patch builders & readers
+// ---------------------------------------------------------------------------
+
+/// Builds a canonical `MCP1` patch binding a `local_void` or `void_totem` to `id` (with snapshot lore).
+pub fn build_bound_waystone_patch(id: WaystoneId, display_name: str, is_totem: bool) -> component.ComponentPatch {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, COMP_KEY_BOUND_WAYSTONE, id.bytes)
+    let line: str = if is_totem {
+        "§6Respawn point: §e${display_name}"
+    } else {
+        "§6Bound to: §e${display_name}"
+    }
+    let lines: [str; 1] = [line]
+    let lore: Vec<u8> = component.encode_lore_payload(lines)
+    component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
+    p
+}
+
+/// Reads the bound `WaystoneId` from a `ComponentPatch`, if present and valid (32 bytes, non-zero).
+pub fn read_bound_waystone_patch(p: component.ComponentPatch) -> Option<WaystoneId> {
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_BOUND_WAYSTONE) else {
+        return .None
+    }
+    if raw.len() != 32u64 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(id) = read_id(raw, mut pos) else { return .None }
+    if waystone_id_is_zero(id) { .None } else { .Some(id) }
+}
+
+/// Builds a canonical `MCP1` patch storing deduplicated `ids` on a `waystone_scroll`.
+pub fn build_scroll_patch(ids: [WaystoneId]) -> component.ComponentPatch {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let n: u64 = if ids.len() > MAX_SCROLL_WAYSTONES { MAX_SCROLL_WAYSTONES } else { ids.len() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n * 32u64)
+    b.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        b.push_bytes(ids[i].bytes)
+        i += 1u64
+    }
+    component.ComponentPatch.set_key(mut p, COMP_KEY_WAYSTONES, b.view_of())
+    let line: str = "§6Stored waystones: §e${n}"
+    let lines: [str; 1] = [line]
+    let lore: Vec<u8> = component.encode_lore_payload(lines)
+    component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
+    p
+}
+
+/// Reads the list of `WaystoneId`s stored in a `waystone_scroll` `ComponentPatch`.
+pub fn read_scroll_patch(p: component.ComponentPatch) -> Option<Vec<WaystoneId>> {
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_WAYSTONES) else {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(n32) = read_u32(raw, mut pos) else { return .None }
+    let n: u64 = n32.to_u64()
+    if n == 0u64 || n > MAX_SCROLL_WAYSTONES || raw.len() - pos != n * 32u64 {
+        return .None
+    }
+    let out: Vec<WaystoneId> = Vec.with_capacity<WaystoneId>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(id) = read_id(raw, mut pos) else { return .None }
+        if !waystone_id_is_zero(id) {
+            out.push(id)
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Builds a canonical `MCP1` patch storing a sneak-broken waystone's data and tooltip lore.
+pub fn build_waystone_item_patch(w: WaystoneRecord) -> component.ComponentPatch {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(1u8)
+    b.push_byte(if w.is_global { 1u8 } else { 0u8 })
+    b.push_u32_le(w.color & 0x00FF_FFFFu32)
+    b.push_u64_le(w.owner.hi)
+    b.push_u64_le(w.owner.lo)
+    push_str_u16(mut b, w.name)
+    push_str_u16(mut b, w.owner_name)
+    let pn: u64 = if w.payments.len() > MAX_PAYMENT_ENTRIES { MAX_PAYMENT_ENTRIES } else { w.payments.len() }
+    b.push_u16_le(pn.to_u16())
+    let i: u64 = 0u64
+    while i < pn {
+        b.push_u64_le(w.payments[i].item_hash)
+        b.push_u32_le(w.payments[i].count)
+        i += 1u64
+    }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, COMP_KEY_WAYSTONE_DATA, b.view_of())
+    let l1: str = "§6[§eStored name§6] §3${w.name}"
+    let l2: str = if w.is_global { "§6[§eGlobal§6] §3ON" } else { "§6[§eGlobal§6] §3OFF" }
+    let lines: [str; 2] = [l1, l2]
+    let lore: Vec<u8> = component.encode_lore_payload(lines)
+    component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
+    p
+}
+
+/// Reads stored waystone data from a sneak-broken waystone `ComponentPatch`.
+pub fn read_waystone_item_patch(p: component.ComponentPatch) -> Option<StoredWaystoneItemData> {
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_WAYSTONE_DATA) else {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(ver) = read_u8(raw, mut pos) else { return .None }
+    if ver != 1u8 { return .None }
+    let .Some(glb) = read_u8(raw, mut pos) else { return .None }
+    if glb > 1u8 { return .None }
+    let .Some(color) = read_u32(raw, mut pos) else { return .None }
+    let .Some(ohi) = read_u64(raw, mut pos) else { return .None }
+    let .Some(olo) = read_u64(raw, mut pos) else { return .None }
+    let .Some(name) = read_str_u16(raw, mut pos, MAX_WAYSTONE_NAME_BYTES) else { return .None }
+    let .Some(owner_name) = read_str_u16(raw, mut pos, MAX_OWNER_NAME_BYTES) else { return .None }
+    if has_control_char(name) || has_control_char(owner_name) { return .None }
+    let .Some(pn16) = read_u16(raw, mut pos) else { return .None }
+    let pn: u64 = pn16.to_u64()
+    if pn > MAX_PAYMENT_ENTRIES || raw.len() - pos != pn * 12u64 {
+        return .None
+    }
+    let payments: Vec<PaymentEntry> = Vec.with_capacity<PaymentEntry>(pn)
+    let i: u64 = 0u64
+    while i < pn {
+        let .Some(ih) = read_u64(raw, mut pos) else { return .None }
+        let .Some(cnt) = read_u32(raw, mut pos) else { return .None }
+        if ih == 0u64 || cnt == 0u32 || cnt > 0x7FFF_FFFFu32 { return .None }
+        payments.push(PaymentEntry { item_hash: ih, count: cnt })
+        i += 1u64
+    }
+    .Some(StoredWaystoneItemData {
+        name: move name
+        is_global: glb == 1u8
+        color: color & 0x00FF_FFFFu32
+        owner: Uuid128 { hi: ohi, lo: olo }
+        owner_name: move owner_name
+        payments: move payments
+    })
+}
+
+// ---------------------------------------------------------------------------
+// C2S & S2C packet codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes a `C2sPacket` into wire bytes.
+pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64)
+    b.push_byte(NET_PROTO_VERSION)
+    match pkt {
+        .Forget { id } => {
+            b.push_byte(C2S_OP_FORGET)
+            b.push_bytes(id.bytes)
+        },
+        .RemoveOwner { id } => {
+            b.push_byte(C2S_OP_REMOVE_OWNER)
+            b.push_bytes(id.bytes)
+        },
+        .Rename { id, name } => {
+            b.push_byte(C2S_OP_RENAME)
+            b.push_bytes(id.bytes)
+            push_str_u16(mut b, name)
+        },
+        .RequestSync => {
+            b.push_byte(C2S_OP_REQUEST_SYNC)
+        },
+        .SyncPrefs { prefs } => {
+            b.push_byte(C2S_OP_SYNC_PREFS)
+            b.push_byte(encode_prefs_byte(prefs))
+        },
+        .Teleport { target, source, source_id } => {
+            b.push_byte(C2S_OP_TELEPORT)
+            b.push_byte(teleport_source_to_u8(source))
+            b.push_bytes(target.bytes)
+            b.push_bytes(source_id.bytes)
+        },
+        .ToggleGlobal { id } => {
+            b.push_byte(C2S_OP_TOGGLE_GLOBAL)
+            b.push_bytes(id.bytes)
+        },
+        .CloseScreen => {
+            b.push_byte(C2S_OP_CLOSE_SCREEN)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Strictly decodes a `C2sPacket`, rejecting unknown versions/opcodes, trailing bytes,
+/// server-only teleport sources (`VoidTotem`, `LocalVoid`), and invalid/oversized names.
+pub fn decode_c2s(raw: [u8]) -> Option<C2sPacket> {
+    if raw.len() < 2u64 || raw.len() > NET_C2S_MAX_BYTES {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(ver) = read_u8(raw, mut pos) else { return .None }
+    let .Some(op) = read_u8(raw, mut pos) else { return .None }
+    if ver != NET_PROTO_VERSION {
+        return .None
+    }
+    if op == C2S_OP_FORGET {
+        let .Some(id) = read_id(raw, mut pos) else { return .None }
+        if pos != raw.len() || waystone_id_is_zero(id) { return .None }
+        return .Some(.Forget { id })
+    }
+    if op == C2S_OP_REMOVE_OWNER {
+        let .Some(id) = read_id(raw, mut pos) else { return .None }
+        if pos != raw.len() || waystone_id_is_zero(id) { return .None }
+        return .Some(.RemoveOwner { id })
+    }
+    if op == C2S_OP_RENAME {
+        let .Some(id) = read_id(raw, mut pos) else { return .None }
+        let .Some(name_raw) = read_str_u16(raw, mut pos, MAX_WAYSTONE_NAME_BYTES) else { return .None }
+        if pos != raw.len() || waystone_id_is_zero(id) { return .None }
+        let .Some(name) = sanitize_waystone_name(name_raw) else { return .None }
+        return .Some(.Rename { id, name: move name })
+    }
+    if op == C2S_OP_REQUEST_SYNC {
+        if pos != raw.len() { return .None }
+        return .Some(.RequestSync)
+    }
+    if op == C2S_OP_SYNC_PREFS {
+        let .Some(pb) = read_u8(raw, mut pos) else { return .None }
+        let .Some(prefs) = decode_prefs_byte(pb) else { return .None }
+        if pos != raw.len() { return .None }
+        return .Some(.SyncPrefs { prefs })
+    }
+    if op == C2S_OP_TELEPORT {
+        let .Some(src_raw) = read_u8(raw, mut pos) else { return .None }
+        let .Some(source) = teleport_source_from_u8(src_raw) else { return .None }
+        // `VoidTotem` and `LocalVoid` are strictly server-triggered; never accept from C2S!
+        if source == .VoidTotem || source == .LocalVoid {
+            return .None
+        }
+        let .Some(target) = read_id(raw, mut pos) else { return .None }
+        let .Some(source_id) = read_id(raw, mut pos) else { return .None }
+        if pos != raw.len() || waystone_id_is_zero(target) { return .None }
+        if source == .Waystone && waystone_id_is_zero(source_id) { return .None }
+        return .Some(.Teleport { target, source, source_id })
+    }
+    if op == C2S_OP_TOGGLE_GLOBAL {
+        let .Some(id) = read_id(raw, mut pos) else { return .None }
+        if pos != raw.len() || waystone_id_is_zero(id) { return .None }
+        return .Some(.ToggleGlobal { id })
+    }
+    if op == C2S_OP_CLOSE_SCREEN {
+        if pos != raw.len() { return .None }
+        return .Some(.CloseScreen)
+    }
+    .None
+}
+
+/// Encodes an `S2cPacket` into wire bytes (returns `.None` if it exceeds `NET_S2C_MAX_BYTES`).
+pub fn encode_s2c(pkt: S2cPacket) -> Option<Vec<u8>> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(NET_PROTO_VERSION)
+    match pkt {
+        .SyncWaystones { waystones } => {
+            b.push_byte(S2C_OP_SYNC_WAYSTONES)
+            b.push_u32_le(waystones.len().to_u32())
+            let i: u64 = 0u64
+            while i < waystones.len() {
+                encode_waystone_rec(mut b, waystones[i], false)
+                if b.len() > NET_S2C_MAX_BYTES {
+                    return .None
+                }
+                i += 1u64
+            }
+        },
+        .SyncPlayer { data } => {
+            b.push_byte(S2C_OP_SYNC_PLAYER)
+            encode_player_data(mut b, data)
+        },
+        .OpenScreen { kind, waystone_id, can_edit, can_toggle_global } => {
+            b.push_byte(S2C_OP_OPEN_SCREEN)
+            b.push_byte(screen_kind_to_u8(kind))
+            let fl: u8 = (if can_edit { 1u8 } else { 0u8 }) | (if can_toggle_global { 2u8 } else { 0u8 })
+            b.push_byte(fl)
+            b.push_bytes(waystone_id.bytes)
+        },
+        .VoidRevive => {
+            b.push_byte(S2C_OP_VOID_REVIVE)
+        },
+        .Notify { overlay, text } => {
+            b.push_byte(S2C_OP_NOTIFY)
+            b.push_byte(if overlay { 1u8 } else { 0u8 })
+            push_str_u16(mut b, text)
+        },
+        .SyncConfig { cost_type, cost_item, base_cost, cost_per_block, cost_mult_dim, global_perm } => {
+            b.push_byte(S2C_OP_SYNC_CONFIG)
+            b.push_byte(cost_type_to_u8(cost_type))
+            b.push_byte(perm_level_to_u8(global_perm))
+            push_i32_le(mut b, base_cost)
+            b.push_u32_le(cost_per_block.to_bits())
+            b.push_u32_le(cost_mult_dim.to_bits())
+            push_str_u16(mut b, cost_item)
+        },
+        .CloseScreen => {
+            b.push_byte(S2C_OP_CLOSE_SCREEN)
+        },
+    }
+    if b.len() > NET_S2C_MAX_BYTES {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+/// Strictly decodes an `S2cPacket`.
+pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
+    if raw.len() < 2u64 || raw.len() > NET_S2C_MAX_BYTES {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(ver) = read_u8(raw, mut pos) else { return .None }
+    let .Some(op) = read_u8(raw, mut pos) else { return .None }
+    if ver != NET_PROTO_VERSION {
+        return .None
+    }
+    if op == S2C_OP_SYNC_WAYSTONES {
+        let .Some(cnt32) = read_u32(raw, mut pos) else { return .None }
+        let cnt: u64 = cnt32.to_u64()
+        if cnt > MAX_WAYSTONES || (raw.len() - pos) / 77u64 < cnt {
+            return .None
+        }
+        let out: Vec<WaystoneRecord> = Vec.with_capacity<WaystoneRecord>(cnt)
+        let i: u64 = 0u64
+        while i < cnt {
+            let .Some(rec) = decode_waystone_rec(raw, mut pos, false) else { return .None }
+            out.push(move rec)
+            i += 1u64
+        }
+        if pos != raw.len() { return .None }
+        return .Some(.SyncWaystones { waystones: move out })
+    }
+    if op == S2C_OP_SYNC_PLAYER {
+        let .Some(data) = decode_player_data(raw, mut pos) else { return .None }
+        if pos != raw.len() { return .None }
+        return .Some(.SyncPlayer { data: move data })
+    }
+    if op == S2C_OP_OPEN_SCREEN {
+        let .Some(kr) = read_u8(raw, mut pos) else { return .None }
+        let .Some(kind) = screen_kind_from_u8(kr) else { return .None }
+        let .Some(fl) = read_u8(raw, mut pos) else { return .None }
+        if (fl & 0xFCu8) != 0u8 { return .None }
+        let .Some(wid) = read_id(raw, mut pos) else { return .None }
+        if pos != raw.len() { return .None }
+        return .Some(.OpenScreen {
+            kind
+            waystone_id: wid
+            can_edit: (fl & 1u8) != 0u8
+            can_toggle_global: (fl & 2u8) != 0u8
+        })
+    }
+    if op == S2C_OP_VOID_REVIVE {
+        if pos != raw.len() { return .None }
+        return .Some(.VoidRevive)
+    }
+    if op == S2C_OP_NOTIFY {
+        let .Some(ov) = read_u8(raw, mut pos) else { return .None }
+        if ov > 1u8 { return .None }
+        let .Some(text) = read_str_u16(raw, mut pos, 1024u64) else { return .None }
+        if pos != raw.len() { return .None }
+        return .Some(.Notify { overlay: ov == 1u8, text: move text })
+    }
+    if op == S2C_OP_SYNC_CONFIG {
+        let .Some(ctr) = read_u8(raw, mut pos) else { return .None }
+        let .Some(cost_type) = cost_type_from_u8(ctr) else { return .None }
+        let .Some(gpr) = read_u8(raw, mut pos) else { return .None }
+        let .Some(global_perm) = perm_level_from_u8(gpr) else { return .None }
+        let .Some(base_cost) = read_i32(raw, mut pos) else { return .None }
+        let .Some(cpb_bits) = read_u32(raw, mut pos) else { return .None }
+        let .Some(cmd_bits) = read_u32(raw, mut pos) else { return .None }
+        let .Some(cost_item) = read_str_u16(raw, mut pos, 256u64) else { return .None }
+        let cpb: f32 = std.f32.from_bits(cpb_bits)
+        let cmd: f32 = std.f32.from_bits(cmd_bits)
+        if pos != raw.len() || base_cost < 0i32 || !std.f32.is_finite(cpb) || !std.f32.is_finite(cmd) || cpb < 0.0f32 || cmd < 0.0f32 {
+            return .None
+        }
+        return .Some(.SyncConfig {
+            cost_type
+            cost_item: move cost_item
+            base_cost
+            cost_per_block: cpb
+            cost_mult_dim: cmd
+            global_perm
+        })
+    }
+    if op == S2C_OP_CLOSE_SCREEN {
+        if pos != raw.len() { return .None }
+        return .Some(.CloseScreen)
+    }
+    .None
+}

@@ -1,0 +1,462 @@
+namespace fwaystones
+
+// Pure unit, property, codec, SHA-256, economy, content-pack, render-mesh,
+// command-parser, and `@budget(max_heap_allocs: 0)` tests for `fwaystones`.
+
+priv fn make_test_ws(name: str, dim: i32, dim_name: str, x: i32, y: i32, z: i32, facing: Facing) -> WaystoneRecord {
+    WaystoneRecord {
+        id: create_waystone_id(dim_name, x, y, z)
+        name: name.clone()
+        dim
+        dim_name: dim_name.clone()
+        x
+        y
+        z
+        variant: .Stone
+        facing
+        is_global: false
+        mossy: false
+        generated: false
+        waterlogged_lower: false
+        waterlogged_upper: false
+        owner: uuid_nil()
+        owner_name: ""
+        color: 0x336699u32
+        payments: Vec.new<PaymentEntry>()
+        looking_rot_r: 0.0f32
+        turning_speed_r: 2.0f32
+        tick_delta: 0u16
+    }
+}
+
+test "content_pack_registers_exact_counts_props_shapes_and_tab" {
+    let raw: Vec<u8> = build_content_defs()
+    assert raw.len() > 320u64
+    assert content.verify_header(raw.view_of()) is .Ok(_)
+    assert content.verify_digest(raw.view_of()) is .Ok(_)
+    assert content.count_of(raw.view_of(), content.TBL_BLOCK) == 9u32
+    assert content.count_of(raw.view_of(), content.TBL_ITEM) == 16u32
+    assert content.count_of(raw.view_of(), content.TBL_CREATIVE_TAB) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_STATE_PROP) == 3u32
+
+    // Verify all 9 waystone blocks have exact hardness, blast resistance, flags, state_bits, and 3 MBSP props.
+    let vars: [WaystoneVariant; 9] = all_variants()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let h: u64 = variant_hash(vars[i])
+        let .Some(bd) = content.find_block(raw.view_of(), h) else {
+            assert false
+            return
+        }
+        assert bd.hardness == 4.0f32
+        assert bd.blast_res == 3_600_000.0f32
+        assert (bd.flags & content.BLK_REQUIRES_TOOL) != 0u32
+        assert (bd.flags & content.BLK_WATERLOGGABLE) != 0u32
+        assert (bd.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+        assert (bd.flags & content.BLK_TICKLESS) == 0u32
+        assert (bd.state_bits & content.STATE_FACING) != 0u16
+        assert (bd.state_bits & content.STATE_WATERLOGGED) != 0u16
+        assert (bd.state_bits & content.STATE_ACTIVE) != 0u16
+        assert bd.min_tool_tier == 2u8
+        assert bd.tool_kind_mask == content.TOOL_PICKAXE
+        let .Some(span) = content.find_block_state_props(raw.view_of(), h) else {
+            assert false
+            return
+        }
+        assert span.prop_count == 3u8
+        // Matching block item exists with stack 64 and assigned to tab 0.
+        let .Some(it) = content.find_item(raw.view_of(), h) else {
+            assert false
+            return
+        }
+        assert it.max_stack == 64u16
+        assert it.category == content.ITEM_BLOCK_ITEM
+        assert it.tab_id == 0u32
+        i += 1u64
+    }
+
+    // Verify all 7 standalone items: exact stack limits and fireproof flags.
+    let .Some(pw) = content.find_item(raw.view_of(), item_hash(.PocketWormhole)) else { assert false; return }
+    assert pw.max_stack == 1u16 && (pw.flags & content.ITEM_FIREPROOF) != 0u32 && pw.tab_id == 0u32
+    let .Some(aw) = content.find_item(raw.view_of(), item_hash(.AbyssWatcher)) else { assert false; return }
+    assert aw.max_stack == 4u16 && (aw.flags & content.ITEM_FIREPROOF) != 0u32 && aw.tab_id == 0u32
+    let .Some(ws) = content.find_item(raw.view_of(), item_hash(.WaystoneScroll)) else { assert false; return }
+    assert ws.max_stack == 1u16 && (ws.flags & content.ITEM_FIREPROOF) == 0u32 && ws.tab_id == 0u32
+    let .Some(lv) = content.find_item(raw.view_of(), item_hash(.LocalVoid)) else { assert false; return }
+    assert lv.max_stack == 1u16 && (lv.flags & content.ITEM_FIREPROOF) == 0u32 && lv.tab_id == 0u32
+    let .Some(vt) = content.find_item(raw.view_of(), item_hash(.VoidTotem)) else { assert false; return }
+    assert vt.max_stack == 1u16 && (vt.flags & content.ITEM_FIREPROOF) == 0u32 && vt.tab_id == 0u32
+    let .Some(si) = content.find_item(raw.view_of(), item_hash(.ScrollOfInfiniteKnowledge)) else { assert false; return }
+    assert si.max_stack == 1u16 && (si.flags & content.ITEM_FIREPROOF) != 0u32 && si.tab_id == 0u32
+    let .Some(wd) = content.find_item(raw.view_of(), item_hash(.WaystoneDebugger)) else { assert false; return }
+    assert wd.max_stack == 1u16 && (wd.flags & content.ITEM_FIREPROOF) != 0u32 && wd.tab_id == 0u32
+
+    // Verify creative tab icon resolves to `fwaystones:waystone` sorted index.
+    let .Some(tab) = content.find_creative_tab(raw.view_of(), content.id_hash(FW_NS, CREATIVE_TAB_PATH)) else {
+        assert false
+        return
+    }
+    let .Some(ws_idx) = content.find_index(raw.view_of(), content.TBL_ITEM, variant_hash(.Stone)) else {
+        assert false
+        return
+    }
+    assert tab.icon_item_id == ws_idx
+
+    // Verify exact MSH2 voxel shapes (3-box bottom, 11-box top).
+    let bot: [content.QuarterBox; 3] = waystone_bottom_boxes()
+    let top: [content.QuarterBox; 11] = waystone_top_boxes()
+    assert bot.len() == 3u64 && top.len() == 11u64
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        assert content.QuarterBox.is_valid(bot[bi]) && !content.QuarterBox.is_empty(bot[bi])
+        bi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < 11u64 {
+        assert content.QuarterBox.is_valid(top[ti]) && !content.QuarterBox.is_empty(top[ti])
+        ti += 1u64
+    }
+    assert content.mcnt_msh2_slice(raw.view_of()).len() > 0u64
+}
+
+test "sha256_nist_vectors_and_waystone_hash_determinism" {
+    // FIPS 180-4 empty string
+    let empty: [u8; 0] = []
+    let h0: WaystoneId = WaystoneId { bytes: sha256_bytes(empty) }
+    assert waystone_id_hex(h0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    // "abc"
+    let abc: Vec<u8> = std.bytes.of_str("abc")
+    let h1: WaystoneId = WaystoneId { bytes: sha256_bytes(abc.view_of()) }
+    assert waystone_id_hex(h1) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    // 56-byte message (exercises the 2-block padding boundary rem >= 56)
+    let m56: Vec<u8> = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    let h2: WaystoneId = WaystoneId { bytes: sha256_bytes(m56.view_of()) }
+    assert waystone_id_hex(h2) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    // Distinct coords/dims produce distinct deterministic hashes.
+    let a: WaystoneId = create_waystone_id("minecraft:overworld", 10i32, 64i32, -20i32)
+    let b: WaystoneId = create_waystone_id("minecraft:overworld", 10i32, 64i32, -20i32)
+    let c: WaystoneId = create_waystone_id("minecraft:the_nether", 10i32, 64i32, -20i32)
+    let d: WaystoneId = create_waystone_id("minecraft:overworld", 11i32, 64i32, -20i32)
+    assert waystone_id_eq(a, b)
+    assert !waystone_id_eq(a, c)
+    assert !waystone_id_eq(a, d)
+    assert !waystone_id_is_zero(a)
+}
+
+test "name_generator_sanitizer_uuid_and_facing" {
+    let rng: u64 = 123456789u64
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let nm: str = generate_waystone_name(mut rng)
+        assert nm.len() == 8u64 || nm == "DeatHunter was here"
+        if nm.len() == 8u64 {
+            assert nm.byte(0u64) >= 'B' && nm.byte(0u64) <= 'Z'
+        }
+        let col: u32 = generate_random_color(mut rng)
+        assert col < 0x00FF_FFFFu32
+        i += 1u64
+    }
+    assert sanitize_waystone_name("Home Base") == .Some("Home Base")
+    assert sanitize_waystone_name("1234567890123456") == .Some("1234567890123456")
+    assert sanitize_waystone_name("12345678901234567") is .None
+    assert sanitize_waystone_name("bad\nname") is .None
+    assert sanitize_waystone_name("bad\x00name") is .None
+    assert sanitize_waystone_name("") == .Some("")
+
+    let u: Uuid128 = Uuid128 { hi: 0x0123_4567_89AB_CDEFu64, lo: 0xFEDC_BA98_7654_3210u64 }
+    assert uuid_to_str(u) == "01234567-89ab-cdef-fedc-ba9876543210"
+
+    assert facing_opposite_from_yaw(0.0f32) == .North
+    assert facing_opposite_from_yaw(90.0f32) == .East
+    assert facing_opposite_from_yaw(180.0f32) == .South
+    assert facing_opposite_from_yaw(-90.0f32) == .West
+    assert facing_opposite_from_yaw(270.0f32) == .West
+    assert facing_opposite_from_yaw(std.f32.from_bits(0x7FC0_0000u32)) == .North
+
+    let sn: str = format_waystone_state_name(.DeepslateBrick, .East, true, true, false, true, false)
+    assert sn == "fwaystones:deepslate_brick_waystone[active=true,facing=east,generated=true,half=upper,mossy=false,waterlogged=false]"
+    assert variant_from_state_name(sn) == .Some(.DeepslateBrick)
+    assert facing_from_state_name(sn) == .Some(.East)
+}
+
+test "search_types_filter_sort_and_dimension_blacklists" {
+    assert search_matches(.Contains, "Nether Hub", "her h")
+    assert !search_matches(.Contains, "Nether Hub", "nhb")
+    assert search_matches(.ContainsSubsequence, "Nether Hub", "nhb")
+    assert !search_matches(.ContainsSubsequence, "Nether Hub", "bhn")
+    assert search_matches(.StartsWith, "Nether Hub", "neth")
+    assert !search_matches(.StartsWith, "Nether Hub", "hub")
+    assert search_matches(.StartsWith, "Alpha", "")
+
+    let list: Vec<WaystoneRecord> = Vec.new<WaystoneRecord>()
+    let w_z: WaystoneRecord = make_test_ws("Zebra", 0i32, "minecraft:overworld", 0i32, 64i32, 0i32, .North)
+    let w_a: WaystoneRecord = make_test_ws("Alpha", 0i32, "minecraft:overworld", 10i32, 64i32, 0i32, .South)
+    let w_g: WaystoneRecord = make_test_ws("GlobalHub", -1i32, "minecraft:the_nether", 0i32, 64i32, 0i32, .East)
+    w_g.is_global = true
+    let w_u: WaystoneRecord = make_test_ws("Secret", 1i32, "minecraft:the_end", 0i32, 64i32, 0i32, .West)
+    let id_z: WaystoneId = w_z.id
+    let id_a: WaystoneId = w_a.id
+    list.push(move w_z)
+    list.push(move w_a)
+    list.push(move w_g)
+    list.push(move w_u)
+
+    let disc: [WaystoneId; 2] = [id_z, id_a]
+    let prefs: PlayerPrefs = PlayerPrefs.defaults()
+    let f1: Vec<u64> = filter_and_sort_waystones(list.view_of(), disc, prefs, "", waystone_id_zero())
+    assert f1.len() == 3u64
+    assert list[f1[0u64]].name == "Alpha"
+    assert list[f1[1u64]].name == "GlobalHub"
+    assert list[f1[2u64]].name == "Zebra"
+
+    // Hide global waystones.
+    prefs.view_global = false
+    let f2: Vec<u64> = filter_and_sort_waystones(list.view_of(), disc, prefs, "", waystone_id_zero())
+    assert f2.len() == 2u64
+
+    // Hide discovered, keep current waystone visible.
+    prefs.view_discovered = false
+    let f3: Vec<u64> = filter_and_sort_waystones(list.view_of(), disc, prefs, "", id_z)
+    assert f3.len() == 1u64 && list[f3[0u64]].name == "Zebra"
+
+    // Dimension blacklist wildcards.
+    let bl: [str; 2] = ["minecraft:the_end", "custom:*"]
+    assert dimension_matches_blacklist(bl, "minecraft:the_end")
+    assert !dimension_matches_blacklist(bl, "minecraft:overworld")
+    assert dimension_matches_blacklist(bl, "custom:void")
+    assert !dimension_matches_blacklist(bl, "custom2:void")
+    let star: [str; 1] = ["*"]
+    assert dimension_matches_blacklist(star, "minecraft:overworld")
+}
+
+test "economy_cost_xp_curve_overflow_and_permissions" {
+    // Exact vanilla XP table checkpoints.
+    assert xp_at_level(0i32) == 0i64
+    assert xp_at_level(1i32) == 7i64
+    assert xp_at_level(16i32) == 352i64
+    assert xp_at_level(17i32) == 394i64
+    assert xp_at_level(30i32) == 1395i64
+    assert xp_at_level(31i32) == 1507i64
+    assert xp_at_level(32i32) == 1628i64
+    assert xp_points_for_level_deduction(5i32, 0.0f32, 1i32) == .Some((xp_at_level(5i32) - xp_at_level(4i32)).to_i32())
+    assert xp_points_for_level_deduction(2i32, 0.0f32, 3i32) is .None
+
+    let cc: CostSettings = CostSettings {
+        cost_type: .Experience
+        cost_item: "minecraft:ender_pearl"
+        base_cost: 2i32
+        cost_per_block_distance: 0.5f32
+        cost_multiplier_between_dimensions: 3.0f32
+    }
+    let p0: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    // Adjacent (dist 1.0 <= 1.4142) -> base cost only.
+    assert compute_teleport_cost(cc, p0, 1i32, 64i32, 0i32, "minecraft:overworld", "minecraft:overworld") == .Some(2i32)
+    // 100 blocks away -> 2 + (100 - 1.4142) * 0.5 = 51.2929 -> 51.
+    assert compute_teleport_cost(cc, p0, 100i32, 64i32, 0i32, "minecraft:overworld", "minecraft:overworld") == .Some(51i32)
+    // Cross-dimension -> 2 * 3.0 = 6.
+    assert compute_teleport_cost(cc, p0, 10000i32, 64i32, 0i32, "minecraft:overworld", "minecraft:the_nether") == .Some(6i32)
+
+    // NaN / Inf / negative / overflow all fail closed to `.None`.
+    let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let inf32: f32 = std.f32.from_bits(0x7F80_0000u32)
+    assert compute_teleport_cost(cc, marrow.Vec3d { x: nan64, y: 0.0f64, z: 0.0f64 }, 0i32, 0i32, 0i32, "a:b", "a:b") is .None
+    let bad_neg: CostSettings = CostSettings { base_cost: -1i32, cost_type: .Level, cost_item: "minecraft:ender_pearl", cost_per_block_distance: 0.0f32, cost_multiplier_between_dimensions: 1.0f32 }
+    assert compute_teleport_cost(bad_neg, p0, 0i32, 64i32, 0i32, "a:b", "a:b") is .None
+    let bad_inf: CostSettings = CostSettings { base_cost: 10i32, cost_type: .Level, cost_item: "minecraft:ender_pearl", cost_per_block_distance: 0.0f32, cost_multiplier_between_dimensions: inf32 }
+    assert compute_teleport_cost(bad_inf, p0, 0i32, 64i32, 0i32, "a:b", "a:c") is .None
+    let bad_ovf: CostSettings = CostSettings { base_cost: 1_000_000_000i32, cost_type: .Level, cost_item: "minecraft:ender_pearl", cost_per_block_distance: 0.0f32, cost_multiplier_between_dimensions: 10.0f32 }
+    assert compute_teleport_cost(bad_ovf, p0, 0i32, 64i32, 0i32, "a:b", "a:c") is .None
+
+    // Cooldown formatting.
+    assert format_cooldown_seconds(0i32) == "0"
+    assert format_cooldown_seconds(20i32) == "1"
+    assert format_cooldown_seconds(30i32) == "1.5"
+    assert format_cooldown_seconds(21i32) == "1.05"
+    assert format_cooldown_seconds(25i32) == "1.25"
+
+    // Permissions matrix.
+    let cfg: FwConfig = FwConfig.defaults()
+    let owner: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+    let other: Uuid128 = Uuid128 { hi: 3u64, lo: 4u64 }
+    let ws: WaystoneRecord = make_test_ws("Home", 0i32, "minecraft:overworld", 0i32, 64i32, 0i32, .North)
+    ws.owner = owner
+    ws.generated = true
+    assert can_edit_waystone(ws, owner, 0u8)
+    assert !can_edit_waystone(ws, other, 0u8)
+    assert can_edit_waystone(ws, other, 2u8)
+    assert can_toggle_global(cfg, ws, owner, 0u8)
+    assert !can_toggle_global(cfg, ws, other, 0u8)
+    cfg.global_mode_toggle_permission_levels = .Op
+    assert !can_toggle_global(cfg, ws, owner, 0u8)
+    assert can_toggle_global(cfg, ws, other, 2u8)
+    cfg.global_mode_toggle_permission_levels = .None
+    assert !can_toggle_global(cfg, ws, owner, 4u8)
+    assert can_break_waystone(cfg, ws, other, 0u8)
+    cfg.worldgen.unbreakable_generated_waystones = true
+    assert !can_break_waystone(cfg, ws, owner, 4u8)
+    assert !can_redeem_payments(cfg, ws, owner, 0u8)
+    assert can_redeem_payments(cfg, ws, other, 2u8)
+    cfg.can_owners_redeem_payments = true
+    assert can_redeem_payments(cfg, ws, owner, 0u8)
+    assert !can_redeem_payments(cfg, ws, other, 0u8)
+}
+
+test "codecs_roundtrip_and_reject_truncation_corruption_and_spoofs" {
+    let store: WaystoneStore = WaystoneStore.new()
+    let w: WaystoneRecord = make_test_ws("Citadel", -1i32, "minecraft:the_nether", -12i32, 70i32, 44i32, .West)
+    w.variant = .NetherBrick
+    w.is_global = true
+    w.mossy = true
+    w.owner = Uuid128 { hi: 11u64, lo: 22u64 }
+    w.owner_name = "Alice"
+    assert waystone_add_payment(mut w, content.id_hash_full("minecraft:ender_pearl"), 7u32)
+    let wid: WaystoneId = w.id
+    assert store_upsert_waystone(mut store, move w)
+
+    let .Some(pi) = store_ensure_player(mut store, Uuid128 { hi: 11u64, lo: 22u64 }) else { assert false; return }
+    assert player_add_discovered(mut store.players[pi], wid)
+    store.players[pi].prefs.search_type = .ContainsSubsequence
+    store.players[pi].prefs.autofocus_fields = false
+    store.players[pi].teleport_cooldown = 45i32
+
+    let blob: Vec<u8> = encode_world_save(store)
+    let .Some(rt) = decode_world_save(blob.view_of()) else { assert false; return }
+    assert rt == store
+
+    // Every truncation must fail closed.
+    let cut: u64 = 0u64
+    while cut < blob.len() {
+        assert decode_world_save(blob[0u64..cut]) is .None
+        cut += 1u64
+    }
+    // Single-bit flip anywhere must fail closed via xxh64 digest.
+    let fi: u64 = 0u64
+    while fi < blob.len() {
+        let bad: Vec<u8> = blob.slice(0u64, blob.len())
+        bad[fi] = bad[fi] ^ 0x01u8
+        assert decode_world_save(bad.view_of()) is .None
+        fi += 1u64
+    }
+
+    // MCP1 component patches + FWMT meta save roundtrip.
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let bp: component.ComponentPatch = build_bound_waystone_patch(wid, "Citadel", false)
+    let .Some(mid1) = component.ComponentInternTable.intern_patch(mut tbl, bp) else { assert false; return }
+    let ids: [WaystoneId; 1] = [wid]
+    let sp: component.ComponentPatch = build_scroll_patch(ids)
+    let .Some(mid2) = component.ComponentInternTable.intern_patch(mut tbl, sp) else { assert false; return }
+    let wp: component.ComponentPatch = build_waystone_item_patch(rt.waystones[0u64])
+    let .Some(mid3) = component.ComponentInternTable.intern_patch(mut tbl, wp) else { assert false; return }
+
+    let mblob: Vec<u8> = encode_meta_save(tbl)
+    let .Some(tbl2) = decode_meta_save(mblob.view_of()) else { assert false; return }
+    let .Some(bp2) = component.ComponentInternTable.lookup_patch(tbl2, mid1) else { assert false; return }
+    assert read_bound_waystone_patch(bp2) == .Some(wid)
+    let .Some(sp2) = component.ComponentInternTable.lookup_patch(tbl2, mid2) else { assert false; return }
+    let .Some(sids) = read_scroll_patch(sp2) else { assert false; return }
+    assert sids.len() == 1u64 && waystone_id_eq(sids[0u64], wid)
+    let .Some(wp2) = component.ComponentInternTable.lookup_patch(tbl2, mid3) else { assert false; return }
+    let .Some(saved) = read_waystone_item_patch(wp2) else { assert false; return }
+    assert saved.name == "Citadel" && saved.is_global && saved.payments.len() == 1u64 && saved.payments[0u64].count == 7u32
+
+    // C2S spoof rejections: VoidTotem and LocalVoid must be rejected at decode time!
+    let spoof_vt: Vec<u8> = encode_c2s(.Teleport { target: wid, source: .VoidTotem, source_id: waystone_id_zero() })
+    assert decode_c2s(spoof_vt.view_of()) is .None
+    let spoof_lv: Vec<u8> = encode_c2s(.Teleport { target: wid, source: .LocalVoid, source_id: waystone_id_zero() })
+    assert decode_c2s(spoof_lv.view_of()) is .None
+    // Waystone source with zero source_id rejected.
+    let spoof_ws: Vec<u8> = encode_c2s(.Teleport { target: wid, source: .Waystone, source_id: waystone_id_zero() })
+    assert decode_c2s(spoof_ws.view_of()) is .None
+    // Oversized rename rejected.
+    let spoof_rn: Vec<u8> = encode_c2s(.Rename { id: wid, name: "ThisNameIsWayTooLongFor16" })
+    assert decode_c2s(spoof_rn.view_of()) is .None
+    // Valid C2S roundtrip + trailing byte rejected.
+    let ok_rn: Vec<u8> = encode_c2s(.Rename { id: wid, name: "NewName" })
+    assert decode_c2s(ok_rn.view_of()) == .Some(.Rename { id: wid, name: "NewName" })
+    ok_rn.push(0u8)
+    assert decode_c2s(ok_rn.view_of()) is .None
+    // SyncPrefs with reserved bits rejected.
+    let bad_prefs: [u8; 3] = [NET_PROTO_VERSION, C2S_OP_SYNC_PREFS, 0x80u8]
+    assert decode_c2s(bad_prefs) is .None
+
+    // S2C roundtrip.
+    let .Some(s2c_raw) = encode_s2c(.SyncConfig {
+        cost_type: .Item
+        cost_item: "minecraft:diamond"
+        base_cost: 3i32
+        cost_per_block: 0.25f32
+        cost_mult_dim: 2.0f32
+        global_perm: .Op
+    }) else { assert false; return }
+    assert decode_s2c(s2c_raw.view_of()) is .Some(.SyncConfig { .. })
+}
+
+test "commands_parser_and_debugger_format" {
+    assert parse_fw_command("give @p stone") == .NotOurs
+    assert parse_fw_command("/fwaystones") == .InvalidUsage
+    assert parse_fw_command("/fwaystones delete") == .DeleteDimension
+    assert parse_fw_command("fwaystones delete") == .DeleteDimension
+    assert parse_fw_command("fwaystones delete extra") == .InvalidUsage
+    assert parse_fw_command("fwaystones forget_all") == .ForgetAllSelf
+    assert parse_fw_command("fwaystones forget_all Bob") == .ForgetAllPlayer { target_name: "Bob" }
+    assert parse_fw_command("fwaystones reload") == .Reload
+    assert command_required_perm(.DeleteDimension) == 1u8
+    assert command_required_perm(.ForgetAllSelf) == 0u8
+    assert command_required_perm(.ForgetAllPlayer { target_name: "Bob" }) == 1u8
+    assert command_required_perm(.Reload) == 2u8
+
+    let w: WaystoneRecord = make_test_ws("Spawn", 0i32, "minecraft:overworld", 0i32, 64i32, 0i32, .North)
+    let dbg_s: str = format_debug_waystone(w)
+    assert dbg_s.contains("Spawn") && dbg_s.contains("NO-OWNER")
+    let dbg_p: str = format_debug_player("Steve", 4u64, 12i32)
+    assert dbg_p.contains("Steve") && dbg_p.contains("4") && dbg_p.contains("12")
+}
+
+test "render_extruded_mesh_and_zero_alloc_hot_paths" {
+    // 16x16 RGBA with a 2x2 opaque center block -> 4 pixels, 2*4 front/back + 8 outer rim = 16 quads = 64 verts.
+    let rgba: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let coords: [(u64, u64); 4] = [(7u64, 7u64), (8u64, 7u64), (7u64, 8u64), (8u64, 8u64)]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (x, y): (u64, u64) = coords[i]
+        let off: u64 = (y * 16u64 + x) * 4u64
+        rgba[off] = 200u8
+        rgba[off + 3u64] = 255u8
+        i += 1u64
+    }
+    let vb: mesh.Vertex32Builder = build_extruded_item_mesh(rgba.view_of(), 16u32, 16u32)
+    assert mesh.Vertex32Builder.vertex_count(vb) == 64u64
+    assert mesh.Vertex32Builder.index_count(vb) == 96u64
+
+    // UV animation frames wrap across 8 frames every 3 ticks.
+    let uv0: [u16; 4] = watcher_frame_uv_rect(0u64, 8u32)
+    let uv1: [u16; 4] = watcher_frame_uv_rect(3u64, 8u32)
+    let uv8: [u16; 4] = watcher_frame_uv_rect(24u64, 8u32)
+    assert uv0[1u64] == 0u16 && uv1[1u64] > 0u16 && uv8 == uv0
+
+    // Zero-alloc hot tick + instance build check.
+    let store: WaystoneStore = WaystoneStore.new()
+    let w: WaystoneRecord = make_test_ws("Hot", 0i32, "minecraft:overworld", 0i32, 64i32, 0i32, .North)
+    w.owner = Uuid128 { hi: 1u64, lo: 1u64 }
+    let _: bool = store_upsert_waystone(mut store, move w)
+    let .Some(pi) = store_ensure_player(mut store, Uuid128 { hi: 1u64, lo: 1u64 }) else { assert false; return }
+    store.players[pi].teleport_cooldown = 10i32
+    run_hot_path_zero_alloc(mut store)
+    assert store.players[pi].teleport_cooldown == 9i32
+    assert store.waystones[0u64].looking_rot_r > 0.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_path_zero_alloc(mut store: WaystoneStore) {
+    tick_all_cooldowns(mut store)
+    tick_waystone_rotation(mut store.waystones[0u64], false, 0.0f64, 0.0f64)
+    tick_waystone_rotation(mut store.waystones[0u64], true, 3.0f64, 2.0f64)
+    let cam: marrow.CameraPose = marrow.camera_pose_empty()
+    let uv: [u16; 4] = watcher_frame_uv_rect(9u64, 8u32)
+    let inst: marrow.MeshInstance = make_watcher_instance(store.waystones[0u64], cam, uv, 12u8, 15u8)
+    assert inst.rel_pos_sx[3u64] == 0.5f32
+    assert search_matches(.ContainsSubsequence, "Hot", "ht")
+}

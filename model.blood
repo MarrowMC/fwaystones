@@ -1,0 +1,1041 @@
+namespace fwaystones
+
+// Core data model: SHA-256 waystone hashes (byte-identical to upstream
+// `WaystoneBlockEntity.createHashString`), deterministic PRNG + random name
+// generator, `WaystoneRecord`, `PlayerWaystoneData`, `WaystoneStore`, search
+// filtering/sorting, and zero-allocation rotation & cooldown tick helpers.
+
+/// Fixed 32-byte SHA-256 waystone identifier (zero-allocation, `Copy`, `Eq`).
+@derive(Copy, Eq)
+pub struct WaystoneId {
+    /// Raw 32-byte SHA-256 digest.
+    pub bytes: [u8; 32]
+}
+
+/// Returns the all-zero sentinel `WaystoneId`.
+@budget(max_heap_allocs: 0)
+pub fn waystone_id_zero() -> WaystoneId {
+    WaystoneId { bytes: [0u8; 32] }
+}
+
+/// Returns `true` when every byte of `id` is zero.
+@budget(max_heap_allocs: 0)
+pub fn waystone_id_is_zero(id: WaystoneId) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if id.bytes[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `a` and `b` contain identical 32-byte digests.
+@budget(max_heap_allocs: 0)
+pub fn waystone_id_eq(a: WaystoneId, b: WaystoneId) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.bytes[i] != b.bytes[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Formats a `WaystoneId` as a 64-character lowercase hexadecimal string.
+pub fn waystone_id_hex(id: WaystoneId) -> str {
+    let hex: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let v: u8 = id.bytes[i]
+        b.push_byte(hex[(v >> 4u8).to_u64()])
+        b.push_byte(hex[(v & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// 128-bit player UUID (`(0, 0)` means absent / no owner).
+@derive(Copy, Eq)
+pub struct Uuid128 {
+    /// Most-significant 64 bits.
+    pub hi: u64
+    /// Least-significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns the nil `Uuid128` (`0, 0`).
+@budget(max_heap_allocs: 0)
+pub fn uuid_nil() -> Uuid128 {
+    Uuid128 { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when `u` is nil (`0, 0`).
+@budget(max_heap_allocs: 0)
+pub fn uuid_is_nil(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Formats a `Uuid128` as canonical `8-4-4-4-12` lowercase hexadecimal.
+pub fn uuid_to_str(u: Uuid128) -> str {
+    let hex: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            b.push_byte('-')
+        }
+        let byte_val: u8 = if i < 8u64 {
+            ((u.hi >> ((7u64 - i) * 8u64)) & 0xFFu64).to_u8()
+        } else {
+            ((u.lo >> ((15u64 - i) * 8u64)) & 0xFFu64).to_u8()
+        }
+        b.push_byte(hex[(byte_val >> 4u8).to_u64()])
+        b.push_byte(hex[(byte_val & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood FIPS 180-4 SHA-256 (for exact upstream waystone hash parity)
+// ---------------------------------------------------------------------------
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn sha256_compress(mut h: [u32; 8], block: [u8; 64]) {
+    let w: [u32; 64] = [0u32; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let off: u64 = i * 4u64
+        w[i] = (block[off].to_u32() << 24u32)
+            | (block[off + 1u64].to_u32() << 16u32)
+            | (block[off + 2u64].to_u32() << 8u32)
+            | block[off + 3u64].to_u32()
+        i += 1u64
+    }
+    while i < 64u64 {
+        let s0: u32 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1: u32 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        i += 1u64
+    }
+    let a: u32 = h[0u64]
+    let b: u32 = h[1u64]
+    let c: u32 = h[2u64]
+    let d: u32 = h[3u64]
+    let e: u32 = h[4u64]
+    let f: u32 = h[5u64]
+    let g: u32 = h[6u64]
+    let hh: u32 = h[7u64]
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let s1: u32 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+        let ch: u32 = (e & f) ^ ((~e) & g)
+        let t1: u32 = hh + s1 + ch + SHA256_K[r] + w[r]
+        let s0: u32 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+        let t2: u32 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        r += 1u64
+    }
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+    h[4u64] = h[4u64] + e
+    h[5u64] = h[5u64] + f
+    h[6u64] = h[6u64] + g
+    h[7u64] = h[7u64] + hh
+}
+
+/// Computes the FIPS 180-4 SHA-256 digest of `data` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    let h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let block: [u8; 64] = [0u8; 64]
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    while pos + 64u64 <= n {
+        let j: u64 = 0u64
+        while j < 64u64 {
+            block[j] = data[pos + j]
+            j += 1u64
+        }
+        sha256_compress(mut h, block)
+        pos += 64u64
+    }
+    let rem: u64 = n - pos
+    let k: u64 = 0u64
+    while k < 64u64 {
+        block[k] = if k < rem { data[pos + k] } else { 0u8 }
+        k += 1u64
+    }
+    block[rem] = 0x80u8
+    if rem >= 56u64 {
+        sha256_compress(mut h, block)
+        let z: u64 = 0u64
+        while z < 64u64 {
+            block[z] = 0u8
+            z += 1u64
+        }
+    }
+    let bit_len: u64 = n * 8u64
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        block[56u64 + bi] = ((bit_len >> ((7u64 - bi) * 8u64)) & 0xFFu64).to_u8()
+        bi += 1u64
+    }
+    sha256_compress(mut h, block)
+    let out: [u8; 32] = [0u8; 32]
+    let oi: u64 = 0u64
+    while oi < 8u64 {
+        let word: u32 = h[oi]
+        let off: u64 = oi * 4u64
+        out[off] = ((word >> 24u32) & 0xFFu32).to_u8()
+        out[off + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[off + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[off + 3u64] = (word & 0xFFu32).to_u8()
+        oi += 1u64
+    }
+    out
+}
+
+/// Computes the exact upstream `WaystoneBlockEntity.createHashString` SHA-256 digest for `(dim_name, x, y, z)`.
+pub fn create_waystone_id(dim_name: str, x: i32, y: i32, z: i32) -> WaystoneId {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + dim_name.len())
+    b.push_str("<POS X:")
+    b.push_i64(x.to_i64())
+    b.push_str(", Y:")
+    b.push_i64(y.to_i64())
+    b.push_str(", Z:")
+    b.push_i64(z.to_i64())
+    b.push_str(", WORLD: \">")
+    b.push_str(dim_name)
+    b.push_str("\">")
+    WaystoneId { bytes: sha256_bytes(b.view_of()) }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG & upstream random name / color generation
+// ---------------------------------------------------------------------------
+
+/// Advances a `xorshift64*` PRNG state and returns a pseudo-random `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn rng_next_u64(mut state: u64) -> u64 {
+    let x: u64 = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+/// Returns a pseudo-random `u64` in `[0, bound)` (`0` when `bound == 0`).
+@budget(max_heap_allocs: 0)
+pub fn rng_bound(mut state: u64, bound: u64) -> u64 {
+    if bound == 0u64 {
+        return 0u64
+    }
+    rng_next_u64(mut state) % bound
+}
+
+/// Generates a random 24-bit RGB color (`0..0xFFFFFF`) matching upstream `Utils.getRandomColor`.
+@budget(max_heap_allocs: 0)
+pub fn generate_random_color(mut rng: u64) -> u32 {
+    rng_bound(mut rng, 0x00FF_FFFFu64).to_u32()
+}
+
+/// Generates a random 8-letter `Cvcvcvcv` waystone name (with upstream's `1e-4` `"DeatHunter was here"` easter egg).
+pub fn generate_waystone_name(mut rng: u64) -> str {
+    if rng_bound(mut rng, 10_000u64) == 0u64 {
+        return "DeatHunter was here"
+    }
+    let vowels: [u8; 5] = ['a', 'e', 'i', 'o', 'u']
+    let consonants: [u8; 21] = [
+        'b', 'c', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'm',
+        'n', 'p', 'q', 'r', 's', 't', 'v', 'w', 'x', 'y', 'z',
+    ]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let c: u8 = consonants[rng_bound(mut rng, 21u64)]
+        if i == 0u64 {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        let v: u8 = vowels[rng_bound(mut rng, 5u64)]
+        b.push_byte(v)
+        i += 1u64
+    }
+    b.to_str() ?? "Waystone"
+}
+
+/// Sanitizes and validates a user-supplied waystone name (rejects control chars, caps at 16 codepoints / 64 bytes).
+pub fn sanitize_waystone_name(raw: str) -> Option<str> {
+    if raw.len() > MAX_WAYSTONE_NAME_BYTES {
+        return .None
+    }
+    let count: u64 = 0u64
+    for cp in raw.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+            return .None
+        }
+        count += 1u64
+        if count > MAX_WAYSTONE_NAME_CHARS {
+            return .None
+        }
+    }
+    .Some(raw.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Waystone, payment, and player records
+// ---------------------------------------------------------------------------
+
+/// One accumulated item payment entry stored inside a waystone (from `CostType.Item`).
+@derive(Copy, Eq)
+pub struct PaymentEntry {
+    /// Canonical `xxh64` item registry hash.
+    pub item_hash: u64
+    /// Total accumulated count (`>= 1`).
+    pub count: u32
+}
+
+/// Persistent + transient runtime state of one placed 2-block-tall waystone (anchored at its lower block).
+@derive(Eq)
+pub struct WaystoneRecord {
+    /// Canonical 32-byte SHA-256 hash of `(dim_name, x, y, z)`.
+    pub id: WaystoneId
+    /// Display name (up to 16 chars, or `"DeatHunter was here"` when randomly rolled).
+    pub name: str
+    /// Compact Marrow dimension ID (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// Canonical namespaced dimension string (for example `"minecraft:overworld"`).
+    pub dim_name: str
+    /// Lower-half block X.
+    pub x: i32
+    /// Lower-half block Y.
+    pub y: i32
+    /// Lower-half block Z.
+    pub z: i32
+    /// Block variant (`0..=8`).
+    pub variant: WaystoneVariant
+    /// Horizontal 4-cardinal facing direction.
+    pub facing: Facing
+    /// Whether the waystone is visible/reachable globally by all players.
+    pub is_global: bool
+    /// Whether vines have been applied (`mossy=true`).
+    pub mossy: bool
+    /// Whether the waystone originated from worldgen (`generated=true`).
+    pub generated: bool
+    /// Whether the lower half is waterlogged.
+    pub waterlogged_lower: bool
+    /// Whether the upper half is waterlogged.
+    pub waterlogged_upper: bool
+    /// Owner UUID (`uuid_nil()` when unowned / inactive).
+    pub owner: Uuid128
+    /// Owner display name (`""` when unowned).
+    pub owner_name: str
+    /// 24-bit RGB waypoint/accent color.
+    pub color: u32
+    /// Stored item payments redeemable by owner (if enabled) or OP via sneak-right-click.
+    pub payments: Vec<PaymentEntry>
+    /// Transient client/render Abyss Watcher Y rotation in degrees (`[0, 360)`).
+    pub looking_rot_r: f32
+    /// Transient Abyss Watcher turning speed in degrees/tick (`[2, 20]`).
+    pub turning_speed_r: f32
+    /// Transient tick counter (`0..360`).
+    pub tick_delta: u16
+}
+
+/// Returns `true` when `w` is active (has an owner, matching upstream `WaystoneBlockEntity.updateActiveState`).
+@budget(max_heap_allocs: 0)
+pub fn waystone_is_active(w: WaystoneRecord) -> bool {
+    !uuid_is_nil(w.owner)
+}
+
+/// Clones a `WaystoneRecord` explicitly.
+pub fn clone_waystone(w: WaystoneRecord) -> WaystoneRecord {
+    let pays: Vec<PaymentEntry> = Vec.with_capacity<PaymentEntry>(w.payments.len())
+    let i: u64 = 0u64
+    while i < w.payments.len() {
+        pays.push(w.payments[i])
+        i += 1u64
+    }
+    WaystoneRecord {
+        id: w.id
+        name: w.name.clone()
+        dim: w.dim
+        dim_name: w.dim_name.clone()
+        x: w.x
+        y: w.y
+        z: w.z
+        variant: w.variant
+        facing: w.facing
+        is_global: w.is_global
+        mossy: w.mossy
+        generated: w.generated
+        waterlogged_lower: w.waterlogged_lower
+        waterlogged_upper: w.waterlogged_upper
+        owner: w.owner
+        owner_name: w.owner_name.clone()
+        color: w.color
+        payments: move pays
+        looking_rot_r: w.looking_rot_r
+        turning_speed_r: w.turning_speed_r
+        tick_delta: w.tick_delta
+    }
+}
+
+/// Adds `amount` of `item_hash` to `w.payments` with saturating overflow protection.
+pub fn waystone_add_payment(mut w: WaystoneRecord, item_hash: u64, amount: u32) -> bool {
+    if item_hash == 0u64 || amount == 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < w.payments.len() {
+        if w.payments[i].item_hash == item_hash {
+            let sum: u64 = w.payments[i].count.to_u64() + amount.to_u64()
+            let cap: u64 = 0x7FFF_FFFFu64
+            w.payments[i].count = if sum > cap { cap.to_u32() } else { sum.to_u32() }
+            return true
+        }
+        i += 1u64
+    }
+    if w.payments.len() >= MAX_PAYMENT_ENTRIES {
+        return false
+    }
+    w.payments.push(PaymentEntry { item_hash, count: amount })
+    true
+}
+
+/// Per-player UI preferences (the ONLY player fields a client is allowed to send in `SyncPrefs`).
+@derive(Copy, Eq)
+pub struct PlayerPrefs {
+    /// Show discovered non-global waystones in the list (default `true`).
+    pub view_discovered: bool
+    /// Show global waystones in the list (default `true`).
+    pub view_global: bool
+    /// Automatically focus search/rename fields when opening a screen (default `true`).
+    pub autofocus_fields: bool
+    /// Active search matching mode (default `.Contains`).
+    pub search_type: SearchType
+}
+
+/// Returns default `PlayerPrefs` matching upstream `PlayerEntityMixin`.
+@budget(max_heap_allocs: 0)
+pub fn PlayerPrefs.defaults() -> PlayerPrefs {
+    PlayerPrefs {
+        view_discovered: true
+        view_global: true
+        autofocus_fields: true
+        search_type: .Contains
+    }
+}
+
+/// Persistent per-player waystone state keyed by 128-bit UUID (survives respawn and reconnect).
+@derive(Eq)
+pub struct PlayerWaystoneData {
+    /// Player UUID.
+    pub uuid: Uuid128
+    /// Discovered waystone hashes (deduplicated).
+    pub discovered: Vec<WaystoneId>
+    /// Player UI preferences.
+    pub prefs: PlayerPrefs
+    /// Remaining server-authoritative teleport cooldown in ticks (`>= 0`).
+    pub teleport_cooldown: i32
+}
+
+/// Creates an empty `PlayerWaystoneData` for `uuid`.
+pub fn PlayerWaystoneData.new(uuid: Uuid128) -> PlayerWaystoneData {
+    PlayerWaystoneData {
+        uuid
+        discovered: Vec.new<WaystoneId>()
+        prefs: PlayerPrefs.defaults()
+        teleport_cooldown: 0i32
+    }
+}
+
+/// Clones `PlayerWaystoneData` explicitly.
+pub fn clone_player_data(p: PlayerWaystoneData) -> PlayerWaystoneData {
+    let disc: Vec<WaystoneId> = Vec.with_capacity<WaystoneId>(p.discovered.len())
+    let i: u64 = 0u64
+    while i < p.discovered.len() {
+        disc.push(p.discovered[i])
+        i += 1u64
+    }
+    PlayerWaystoneData {
+        uuid: p.uuid
+        discovered: move disc
+        prefs: p.prefs
+        teleport_cooldown: p.teleport_cooldown
+    }
+}
+
+/// Returns `true` when `p` has discovered `id`.
+@budget(max_heap_allocs: 0)
+pub fn player_has_discovered(p: PlayerWaystoneData, id: WaystoneId) -> bool {
+    let i: u64 = 0u64
+    while i < p.discovered.len() {
+        if waystone_id_eq(p.discovered[i], id) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Adds `id` to `p.discovered` if absent; returns `true` if newly added.
+pub fn player_add_discovered(mut p: PlayerWaystoneData, id: WaystoneId) -> bool {
+    if waystone_id_is_zero(id) || player_has_discovered(p, id) || p.discovered.len() >= MAX_WAYSTONES {
+        return false
+    }
+    p.discovered.push(id)
+    true
+}
+
+/// Removes `id` from `p.discovered` if present; returns `true` if removed.
+pub fn player_remove_discovered(mut p: PlayerWaystoneData, id: WaystoneId) -> bool {
+    let i: u64 = 0u64
+    while i < p.discovered.len() {
+        if waystone_id_eq(p.discovered[i], id) {
+            let last: u64 = p.discovered.len() - 1u64
+            if i != last {
+                p.discovered[i] = p.discovered[last]
+            }
+            let _: Option<WaystoneId> = try { .Some(p.discovered.pop()?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// World-level collection of all waystones and per-player discovery state.
+@derive(Eq)
+pub struct WaystoneStore {
+    /// All registered waystones in the world.
+    pub waystones: Vec<WaystoneRecord>
+    /// Per-player discovery and preference records keyed by UUID.
+    pub players: Vec<PlayerWaystoneData>
+}
+
+/// Creates an empty `WaystoneStore`.
+pub fn WaystoneStore.new() -> WaystoneStore {
+    WaystoneStore {
+        waystones: Vec.new<WaystoneRecord>()
+        players: Vec.new<PlayerWaystoneData>()
+    }
+}
+
+/// Finds the index of waystone `id` in `store.waystones`.
+@budget(max_heap_allocs: 0)
+pub fn store_find_by_id(store: WaystoneStore, id: WaystoneId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < store.waystones.len() {
+        if waystone_id_eq(store.waystones[i].id, id) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the index of a waystone whose lower half is at `(dim, x, y, z)`.
+@budget(max_heap_allocs: 0)
+pub fn store_find_at_lower(store: WaystoneStore, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < store.waystones.len() {
+        let w_dim: i32 = store.waystones[i].dim
+        let w_x: i32 = store.waystones[i].x
+        let w_y: i32 = store.waystones[i].y
+        let w_z: i32 = store.waystones[i].z
+        if w_dim == dim && w_x == x && w_y == y && w_z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the index of a waystone occupying `(dim, x, y, z)` as either its lower (`y`) or upper (`y - 1`) half.
+/// Returns `(index, is_upper)`.
+@budget(max_heap_allocs: 0)
+pub fn store_find_at_either_half(store: WaystoneStore, dim: i32, x: i32, y: i32, z: i32) -> Option<(u64, bool)> {
+    let i: u64 = 0u64
+    while i < store.waystones.len() {
+        let w_dim: i32 = store.waystones[i].dim
+        let w_x: i32 = store.waystones[i].x
+        let w_y: i32 = store.waystones[i].y
+        let w_z: i32 = store.waystones[i].z
+        if w_dim == dim && w_x == x && w_z == z {
+            if w_y == y {
+                return .Some((i, false))
+            }
+            if w_y < 2_147_483_647i32 && w_y + 1i32 == y {
+                return .Some((i, true))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Inserts or replaces a waystone record; returns `true` when newly inserted, `false` when replaced or full.
+pub fn store_upsert_waystone(mut store: WaystoneStore, move rec: WaystoneRecord) -> bool {
+    if store_find_by_id(store, rec.id) is .Some(idx) {
+        store.waystones[idx] = move rec
+        return false
+    }
+    if store.waystones.len() >= MAX_WAYSTONES {
+        return false
+    }
+    store.waystones.push(move rec)
+    true
+}
+
+/// Removes a waystone by `id` and forgets it for all tracked players; returns the removed record if found.
+pub fn store_remove_waystone(mut store: WaystoneStore, id: WaystoneId) -> Option<WaystoneRecord> {
+    let .Some(idx) = store_find_by_id(store, id) else {
+        return .None
+    }
+    let last: u64 = store.waystones.len() - 1u64
+    let removed: WaystoneRecord = if idx == last {
+        let .Some(v) = (try { .Some(store.waystones.pop()?) } catch { NotFound { .. } => .None }) else {
+            return .None
+        }
+        move v
+    } else {
+        let .Some(tail) = (try { .Some(store.waystones.pop()?) } catch { NotFound { .. } => .None }) else {
+            return .None
+        }
+        std.mem.replace<WaystoneRecord>(mut store.waystones[idx], move tail)
+    }
+    let pi: u64 = 0u64
+    while pi < store.players.len() {
+        let _: bool = player_remove_discovered(mut store.players[pi], id)
+        pi += 1u64
+    }
+    .Some(move removed)
+}
+
+/// Removes all waystones in `dim_name` and forgets them for all players; returns the removed records.
+pub fn store_remove_dimension(mut store: WaystoneStore, dim_name: str) -> Vec<WaystoneRecord> {
+    let removed: Vec<WaystoneRecord> = Vec.new<WaystoneRecord>()
+    let ids: Vec<WaystoneId> = Vec.new<WaystoneId>()
+    let i: u64 = 0u64
+    while i < store.waystones.len() {
+        if store.waystones[i].dim_name == dim_name {
+            ids.push(store.waystones[i].id)
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < ids.len() {
+        if store_remove_waystone(mut store, ids[k]) is .Some(rec) {
+            removed.push(move rec)
+        }
+        k += 1u64
+    }
+    removed
+}
+
+/// Finds the index of player `uuid` in `store.players`.
+@budget(max_heap_allocs: 0)
+pub fn store_find_player(store: WaystoneStore, uuid: Uuid128) -> Option<u64> {
+    if uuid_is_nil(uuid) {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < store.players.len() {
+        if store.players[i].uuid == uuid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds or creates a `PlayerWaystoneData` slot for `uuid`; returns `.None` if `uuid` is nil or store is full.
+pub fn store_ensure_player(mut store: WaystoneStore, uuid: Uuid128) -> Option<u64> {
+    if uuid_is_nil(uuid) {
+        return .None
+    }
+    if store_find_player(store, uuid) is .Some(idx) {
+        return .Some(idx)
+    }
+    if store.players.len() >= MAX_PLAYERS {
+        return .None
+    }
+    let idx: u64 = store.players.len()
+    store.players.push(PlayerWaystoneData.new(uuid))
+    .Some(idx)
+}
+
+/// Prunes any discovered hashes that no longer exist in `store.waystones`.
+pub fn store_prune_player(mut store: WaystoneStore, player_idx: u64) {
+    if player_idx >= store.players.len() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < store.players[player_idx].discovered.len() {
+        let id: WaystoneId = store.players[player_idx].discovered[i]
+        if store_find_by_id(store, id) is .None {
+            let _: bool = player_remove_discovered(mut store.players[player_idx], id)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Forgets `id` for player `uuid` (global waystones cannot be forgotten, matching upstream).
+/// Returns `(forgot, owner_cleared)`.
+pub fn store_forget_waystone(
+    mut store: WaystoneStore,
+    uuid: Uuid128,
+    id: WaystoneId,
+    is_singleplayer: bool,
+) -> (bool, bool) {
+    let owner_cleared: bool = false
+    if store_find_by_id(store, id) is .Some(wi) {
+        if store.waystones[wi].is_global {
+            return (false, false)
+        }
+        if (is_singleplayer || store.waystones[wi].owner == uuid) && !uuid_is_nil(store.waystones[wi].owner) {
+            store.waystones[wi].owner = uuid_nil()
+            store.waystones[wi].owner_name = ""
+            owner_cleared = true
+        }
+    }
+    let forgot: bool = if store_find_player(store, uuid) is .Some(pi) {
+        player_remove_discovered(mut store.players[pi], id)
+    } else {
+        false
+    }
+    (forgot, owner_cleared)
+}
+
+/// Forgets all non-global discovered waystones for `uuid`; returns IDs whose owner was cleared.
+pub fn store_forget_all(
+    mut store: WaystoneStore,
+    uuid: Uuid128,
+    is_singleplayer: bool,
+) -> Vec<WaystoneId> {
+    let cleared: Vec<WaystoneId> = Vec.new<WaystoneId>()
+    let .Some(pi) = store_find_player(store, uuid) else {
+        return cleared
+    }
+    let snap: Vec<WaystoneId> = Vec.with_capacity<WaystoneId>(store.players[pi].discovered.len())
+    let i: u64 = 0u64
+    while i < store.players[pi].discovered.len() {
+        snap.push(store.players[pi].discovered[i])
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < snap.len() {
+        let (_f, oc): (bool, bool) = store_forget_waystone(mut store, uuid, snap[k], is_singleplayer)
+        if oc {
+            cleared.push(snap[k])
+        }
+        k += 1u64
+    }
+    cleared
+}
+
+// ---------------------------------------------------------------------------
+// Search matching, filtering, and sorting
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn lower_ascii_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+/// Case-insensitive ASCII `SearchType` match with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn search_matches(mode: SearchType, haystack: str, needle: str) -> bool {
+    let hn: u64 = haystack.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    match mode {
+        .StartsWith => {
+            let i: u64 = 0u64
+            while i < nn {
+                if lower_ascii_byte(haystack.byte(i)) != lower_ascii_byte(needle.byte(i)) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Contains => {
+            let limit: u64 = hn - nn
+            let start: u64 = 0u64
+            while start <= limit {
+                let j: u64 = 0u64
+                let ok: bool = true
+                while j < nn {
+                    if lower_ascii_byte(haystack.byte(start + j)) != lower_ascii_byte(needle.byte(j)) {
+                        ok = false
+                        break
+                    }
+                    j += 1u64
+                }
+                if ok {
+                    return true
+                }
+                start += 1u64
+            }
+            false
+        },
+        .ContainsSubsequence => {
+            let i: u64 = 0u64
+            let j: u64 = 0u64
+            while i < hn && j < nn {
+                if lower_ascii_byte(haystack.byte(i)) == lower_ascii_byte(needle.byte(j)) {
+                    j += 1u64
+                    if j == nn {
+                        return true
+                    }
+                }
+                i += 1u64
+            }
+            false
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn str_cmp_lex(a: str, b: str) -> i32 {
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    let n: u64 = if an < bn { an } else { bn }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+        i += 1u64
+    }
+    if an < bn { -1i32 } else if an > bn { 1i32 } else { 0i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn id_cmp_lex(a: WaystoneId, b: WaystoneId) -> i32 {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.bytes[i] < b.bytes[i] { return -1i32 }
+        if a.bytes[i] > b.bytes[i] { return 1i32 }
+        i += 1u64
+    }
+    0i32
+}
+
+/// Builds the sorted, filtered list of indices into `waystones` matching upstream `UniversalWaystoneScreenHandler`.
+/// When `current_id` is non-zero (open `WaystoneBlockScreen`), that waystone is always included before filtering.
+pub fn filter_and_sort_waystones(
+    waystones: [WaystoneRecord],
+    discovered: [WaystoneId],
+    prefs: PlayerPrefs,
+    filter: str,
+    current_id: WaystoneId,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let has_cur: bool = !waystone_id_is_zero(current_id)
+    let i: u64 = 0u64
+    while i < waystones.len() {
+        let wid: WaystoneId = waystones[i].id
+        let is_glb: bool = waystones[i].is_global
+        let is_cur: bool = has_cur && waystone_id_eq(wid, current_id)
+        let include: bool = if is_cur {
+            true
+        } else if is_glb {
+            prefs.view_global
+        } else if prefs.view_discovered {
+            slice_contains_id(discovered, wid)
+        } else {
+            false
+        }
+        if include && search_matches(prefs.search_type, waystones[i].name, filter) {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    // Insertion sort by (name, id) for deterministic total ordering (fast for typical waystone lists).
+    let a: u64 = 1u64
+    while a < out.len() {
+        let key_idx: u64 = out[a]
+        let b: u64 = a
+        while b > 0u64 {
+            let prev_idx: u64 = out[b - 1u64]
+            let c: i32 = str_cmp_lex(waystones[prev_idx].name, waystones[key_idx].name)
+            let swap: bool = c > 0i32 || (c == 0i32 && id_cmp_lex(waystones[prev_idx].id, waystones[key_idx].id) > 0i32)
+            if !swap {
+                break
+            }
+            out[b] = prev_idx
+            b -= 1u64
+        }
+        out[b] = key_idx
+        a += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slice_contains_id(ids: [WaystoneId], needle: WaystoneId) -> bool {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if waystone_id_eq(ids[i], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hot tick helpers (rotation & cooldowns)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn rot_clamp(clamp_to: f32, value: f32) -> f32 {
+    if value >= clamp_to {
+        value - clamp_to
+    } else if value < 0.0f32 {
+        value + clamp_to
+    } else {
+        value
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_rot_bound(looking: f32, amount: f32, rot: f32) -> bool {
+    let r1: f32 = std.f32.floor(rot + 0.5f32)
+    let r2: f32 = rot_clamp(360.0f32, r1 + 180.0f32)
+    (r1 - amount <= looking && looking <= r1 + amount)
+        || (r2 - amount <= looking && looking <= r2 + amount)
+}
+
+/// Fast zero-allocation `atan2(y, x)` in degrees `[-180, 180]` (max error `< 0.01` deg).
+@budget(max_heap_allocs: 0)
+pub fn atan2_deg(y: f64, x: f64) -> f32 {
+    if !std.f64.is_finite(y) || !std.f64.is_finite(x) || (x == 0.0f64 && y == 0.0f64) {
+        return 0.0f32
+    }
+    let ax: f64 = std.f64.abs(x)
+    let ay: f64 = std.f64.abs(y)
+    let swap: bool = ay > ax
+    let t: f64 = if swap { ax / ay } else { ay / ax }
+    let t2: f64 = t * t
+    // Minimax polynomial for atan(t) on [0, 1] in radians.
+    let atan_t: f64 = t * (0.9998660f64 + t2 * (-0.3302995f64 + t2 * (0.1801410f64 + t2 * (-0.0851330f64 + t2 * 0.0208351f64))))
+    let pi: f64 = 3.141592653589793f64
+    let ang: f64 = if swap { pi * 0.5f64 - atan_t } else { atan_t }
+    let q: f64 = if x < 0.0f64 { pi - ang } else { ang }
+    let signed: f64 = if y < 0.0f64 { -q } else { q }
+    (signed * (180.0f64 / pi)).to_f32()
+}
+
+/// Advances one waystone's Abyss Watcher rotation by one tick (matches upstream `WaystoneBlockEntity.tick`).
+@budget(max_heap_allocs: 0)
+pub fn tick_waystone_rotation(
+    mut w: WaystoneRecord,
+    has_near_player: bool,
+    player_x: f64,
+    player_z: f64,
+) {
+    w.tick_delta = if w.tick_delta + 1u16 >= 360u16 { 0u16 } else { w.tick_delta + 1u16 }
+    if !waystone_is_active(w) {
+        return
+    }
+    if has_near_player {
+        let dx: f64 = player_x - w.x.to_f64() - 0.5f64
+        let dz: f64 = player_z - w.z.to_f64() - 0.5f64
+        let rot_y: f32 = atan2_deg(dz, dx) + 180.0f32
+        if !check_rot_bound(w.looking_rot_r, 2.0f32, rot_y) {
+            let a: f32 = rot_clamp(180.0f32, rot_y)
+            let b: f32 = rot_clamp(180.0f32, w.looking_rot_r)
+            let raw: f32 = a - b + 180.0f32
+            let check: f32 = raw - std.f32.floor(raw / 180.0f32) * 180.0f32
+            if check < 90.0f32 {
+                w.looking_rot_r = w.looking_rot_r + w.turning_speed_r
+            } else {
+                w.looking_rot_r = w.looking_rot_r - w.turning_speed_r
+            }
+            w.looking_rot_r = rot_clamp(360.0f32, w.looking_rot_r)
+            if check_rot_bound(w.looking_rot_r, 10.0f32, rot_y) {
+                w.turning_speed_r = 2.0f32
+            } else {
+                let ns: f32 = w.turning_speed_r + 1.0f32
+                w.turning_speed_r = if ns > 20.0f32 { 20.0f32 } else if ns < 2.0f32 { 2.0f32 } else { ns }
+            }
+        }
+    } else {
+        w.looking_rot_r = w.looking_rot_r + 2.0f32
+    }
+    w.looking_rot_r = rot_clamp(360.0f32, w.looking_rot_r)
+}
+
+/// Decrements all positive per-player teleport cooldowns by 1 tick with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn tick_all_cooldowns(mut store: WaystoneStore) {
+    let i: u64 = 0u64
+    let n: u64 = store.players.len()
+    while i < n {
+        if store.players[i].teleport_cooldown > 0i32 {
+            store.players[i].teleport_cooldown -= 1i32
+        } else if store.players[i].teleport_cooldown < 0i32 {
+            store.players[i].teleport_cooldown = 0i32
+        }
+        i += 1u64
+    }
+}

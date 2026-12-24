@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "group": "waystone",
+  "pattern": [
+    "#A#",
+    "#E#",
+    "#O#"
+  ],
+  "key": {
+    "#": "#fwaystones:deepslate_bricks",
+    "A": "fwaystones:abyss_watcher",
+    "E": "minecraft:emerald",
+    "O": "minecraft:obsidian"
+  },
+  "result": {
+    "id": "fwaystones:deepslate_brick_waystone",
+    "count": 1
+  }
+}

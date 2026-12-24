@@ -1,0 +1,565 @@
+namespace fwaystones
+
+// Canonical identifiers, registry hashes, screen IDs, network channels, save
+// keys, and item/block key helpers for the unofficial Marrow port of Wraith
+// Waystones (fwaystones).
+
+/// Canonical Minecraft resource namespace and Marrow mod ID.
+pub const FW_NS: str = "fwaystones"
+
+/// Total number of registered waystone block variants.
+pub const WAYSTONE_VARIANT_COUNT: u64 = 9u64
+
+/// Total number of registered standalone (non-block) items.
+pub const STANDALONE_ITEM_COUNT: u64 = 7u64
+
+/// Total number of registered items (9 block items + 7 standalone items).
+pub const TOTAL_ITEM_COUNT: u64 = 16u64
+
+/// Creative tab path (`fwaystones:waystones`).
+pub const CREATIVE_TAB_PATH: str = "waystones"
+
+/// Creative tab translation key matching upstream `ItemRegistry`.
+pub const CREATIVE_TAB_TITLE_KEY: str = "itemGroup.fwaystones.fwaystones"
+
+/// Screen ID for `WaystoneBlockScreen` (waystone list and config pages).
+pub const SCREEN_ID_WAYSTONE: u16 = 0x5701u16
+
+/// Screen ID for `PocketWormholeScreen`.
+pub const SCREEN_ID_POCKET_WORMHOLE: u16 = 0x5702u16
+
+/// Screen ID for `AbyssScreen` (Abyss Watcher).
+pub const SCREEN_ID_ABYSS_WATCHER: u16 = 0x5703u16
+
+/// Client-to-server custom payload channel name.
+pub const NET_CHANNEL_C2S: str = "fwaystones:c2s"
+
+/// Server-to-client custom payload channel name.
+pub const NET_CHANNEL_S2C: str = "fwaystones:s2c"
+
+/// Persistent world save blob key for waystones, players, and payment storage.
+pub const SAVE_KEY_WORLD: u64 = 0x4657_5753_5F57_3031u64
+
+/// Persistent world save blob key for the interned `MCP1` component table.
+pub const SAVE_KEY_META: u64 = 0x4657_5753_5F4D_3031u64
+
+/// `MCP1` component key storing a bound 32-byte waystone hash (`local_void`, `void_totem`).
+pub const COMP_KEY_BOUND_WAYSTONE: str = "fwaystones:bound_waystone"
+
+/// `MCP1` component key storing a list of 32-byte waystone hashes (`waystone_scroll`).
+pub const COMP_KEY_WAYSTONES: str = "fwaystones:waystones"
+
+/// `MCP1` component key storing sneak-broken waystone block data.
+pub const COMP_KEY_WAYSTONE_DATA: str = "fwaystones:waystone_data"
+
+/// VFS path to the animated 16x128 (8-frame) Abyss Watcher item sprite.
+pub const ASSET_ABYSS_WATCHER_PNG: str = "assets/fwaystones/textures/item/abyss_watcher.png"
+
+/// Vanilla player inventory slot count mirrored by Marrow (`0..=35` main/hotbar, `36..=39` armor, `40` offhand).
+pub const PLAYER_INV_SLOTS: u16 = 41u16
+
+/// Vanilla main-inventory + hotbar slot count (`0..=35`).
+pub const PLAYER_MAIN_SLOTS: u16 = 36u16
+
+/// Vanilla offhand slot index.
+pub const PLAYER_OFFHAND_SLOT: u16 = 40u16
+
+/// Maximum squared reach distance in blocks for accessing a waystone block (`8.0 * 8.0`).
+pub const WAYSTONE_REACH_SQ: f64 = 64.0f64
+
+/// Radius in blocks within which an active waystone's Abyss Watcher tracks a player.
+pub const WAYSTONE_TRACK_RADIUS: f64 = 4.5f64
+
+/// Maximum waystone name length in Unicode scalar values (matches upstream `EditBox.setMaxLength(16)`).
+pub const MAX_WAYSTONE_NAME_CHARS: u64 = 16u64
+
+/// Maximum waystone name length in UTF-8 bytes (`16 * 4`).
+pub const MAX_WAYSTONE_NAME_BYTES: u64 = 64u64
+
+/// Maximum search filter length in UTF-8 bytes.
+pub const MAX_SEARCH_BYTES: u64 = 64u64
+
+/// Maximum dimension identifier length in UTF-8 bytes.
+pub const MAX_DIM_NAME_BYTES: u64 = 256u64
+
+/// Maximum player profile name length in UTF-8 bytes.
+pub const MAX_OWNER_NAME_BYTES: u64 = 64u64
+
+/// Maximum number of waystones stored in a single world save or scroll.
+pub const MAX_WAYSTONES: u64 = 16384u64
+
+/// Maximum number of waystone hashes stored inside one `waystone_scroll`.
+pub const MAX_SCROLL_WAYSTONES: u64 = 1024u64
+
+/// Maximum number of distinct payment item entries stored in one waystone.
+pub const MAX_PAYMENT_ENTRIES: u64 = 64u64
+
+/// Maximum number of tracked players in one world save blob.
+pub const MAX_PLAYERS: u64 = 16384u64
+
+/// Maximum `EventContext` flag bit: acting player is sneaking.
+pub const EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+
+/// `EventContext` flag bit: interaction used the offhand.
+pub const EV_FLAG_OFFHAND: u32 = 1u32 << 1u32
+
+/// `EventContext` flag bit: acting player is in Creative mode.
+pub const EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
+
+/// `EventContext` flag bit: block break is already committed (for example `/setblock air`).
+pub const EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
+
+/// `EventContext` flag bit: reserved for `FW-GAP-03` (`Player.hasCorrectToolForDrops`).
+pub const EV_FLAG_CAN_HARVEST_PENDING: u32 = 1u32 << 6u32
+
+/// The 9 registered waystone block variants.
+@derive(Copy, Eq)
+pub enum WaystoneVariant {
+    /// `fwaystones:waystone`
+    Stone
+    /// `fwaystones:desert_waystone`
+    Desert
+    /// `fwaystones:stone_brick_waystone`
+    StoneBrick
+    /// `fwaystones:red_desert_waystone`
+    RedDesert
+    /// `fwaystones:nether_brick_waystone`
+    NetherBrick
+    /// `fwaystones:red_nether_brick_waystone`
+    RedNetherBrick
+    /// `fwaystones:end_stone_brick_waystone`
+    EndStoneBrick
+    /// `fwaystones:deepslate_brick_waystone`
+    DeepslateBrick
+    /// `fwaystones:blackstone_brick_waystone`
+    BlackstoneBrick
+}
+
+/// The 7 standalone (non-block) items registered by `fwaystones`.
+@derive(Copy, Eq)
+pub enum FwItemKind {
+    /// `fwaystones:pocket_wormhole`
+    PocketWormhole
+    /// `fwaystones:abyss_watcher`
+    AbyssWatcher
+    /// `fwaystones:waystone_scroll`
+    WaystoneScroll
+    /// `fwaystones:local_void`
+    LocalVoid
+    /// `fwaystones:void_totem`
+    VoidTotem
+    /// `fwaystones:scroll_of_infinite_knowledge`
+    ScrollOfInfiniteKnowledge
+    /// `fwaystones:waystone_debugger`
+    WaystoneDebugger
+}
+
+/// Horizontal 4-cardinal facing direction matching `HorizontalDirectionalBlock.FACING`.
+@derive(Copy, Eq)
+pub enum Facing {
+    /// `-Z` (MC 3D data value `2`).
+    North
+    /// `+Z` (MC 3D data value `3`).
+    South
+    /// `-X` (MC 3D data value `4`).
+    West
+    /// `+X` (MC 3D data value `5`).
+    East
+}
+
+/// Returns the registry path (without `fwaystones:`) for `v`.
+@budget(max_heap_allocs: 0)
+pub fn variant_path(v: WaystoneVariant) -> str {
+    match v {
+        .Stone => "waystone",
+        .Desert => "desert_waystone",
+        .StoneBrick => "stone_brick_waystone",
+        .RedDesert => "red_desert_waystone",
+        .NetherBrick => "nether_brick_waystone",
+        .RedNetherBrick => "red_nether_brick_waystone",
+        .EndStoneBrick => "end_stone_brick_waystone",
+        .DeepslateBrick => "deepslate_brick_waystone",
+        .BlackstoneBrick => "blackstone_brick_waystone",
+    }
+}
+
+/// Returns the full namespaced registry ID for `v`.
+@budget(max_heap_allocs: 0)
+pub fn variant_full_id(v: WaystoneVariant) -> str {
+    match v {
+        .Stone => "fwaystones:waystone",
+        .Desert => "fwaystones:desert_waystone",
+        .StoneBrick => "fwaystones:stone_brick_waystone",
+        .RedDesert => "fwaystones:red_desert_waystone",
+        .NetherBrick => "fwaystones:nether_brick_waystone",
+        .RedNetherBrick => "fwaystones:red_nether_brick_waystone",
+        .EndStoneBrick => "fwaystones:end_stone_brick_waystone",
+        .DeepslateBrick => "fwaystones:deepslate_brick_waystone",
+        .BlackstoneBrick => "fwaystones:blackstone_brick_waystone",
+    }
+}
+
+/// Converts a `WaystoneVariant` to its compact ordinal (`0..=8`).
+@budget(max_heap_allocs: 0)
+pub fn variant_to_u8(v: WaystoneVariant) -> u8 {
+    match v {
+        .Stone => 0u8,
+        .Desert => 1u8,
+        .StoneBrick => 2u8,
+        .RedDesert => 3u8,
+        .NetherBrick => 4u8,
+        .RedNetherBrick => 5u8,
+        .EndStoneBrick => 6u8,
+        .DeepslateBrick => 7u8,
+        .BlackstoneBrick => 8u8,
+    }
+}
+
+/// Converts a compact ordinal (`0..=8`) to a `WaystoneVariant`.
+@budget(max_heap_allocs: 0)
+pub fn variant_from_u8(raw: u8) -> Option<WaystoneVariant> {
+    match raw {
+        0u8 => .Some(.Stone),
+        1u8 => .Some(.Desert),
+        2u8 => .Some(.StoneBrick),
+        3u8 => .Some(.RedDesert),
+        4u8 => .Some(.NetherBrick),
+        5u8 => .Some(.RedNetherBrick),
+        6u8 => .Some(.EndStoneBrick),
+        7u8 => .Some(.DeepslateBrick),
+        8u8 => .Some(.BlackstoneBrick),
+        _ => .None,
+    }
+}
+
+/// Returns all 9 waystone variants in registration order.
+@budget(max_heap_allocs: 0)
+pub fn all_variants() -> [WaystoneVariant; 9] {
+    [
+        .Stone,
+        .Desert,
+        .StoneBrick,
+        .RedDesert,
+        .NetherBrick,
+        .RedNetherBrick,
+        .EndStoneBrick,
+        .DeepslateBrick,
+        .BlackstoneBrick,
+    ]
+}
+
+/// Returns the canonical `xxh64("fwaystones:<path>", 0)` hash for `v`.
+pub fn variant_hash(v: WaystoneVariant) -> u64 {
+    content.id_hash_full(variant_full_id(v))
+}
+
+/// Resolves a canonical `xxh64` block/item hash to a `WaystoneVariant`.
+pub fn variant_from_hash(h: u64) -> Option<WaystoneVariant> {
+    if h == 0u64 {
+        return .None
+    }
+    let vars: [WaystoneVariant; 9] = all_variants()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if variant_hash(vars[i]) == h {
+            return .Some(vars[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves a full block-state name (`fwaystones:<path>` or `fwaystones:<path>[...]`) to a variant.
+pub fn variant_from_state_name(name: str) -> Option<WaystoneVariant> {
+    if !name.starts_with("fwaystones:") {
+        return .None
+    }
+    let vars: [WaystoneVariant; 9] = all_variants()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let fid: str = variant_full_id(vars[i])
+        if name == fid {
+            return .Some(vars[i])
+        }
+        if name.len() > fid.len() && name.starts_with(fid) && name.byte(fid.len()) == '[' {
+            return .Some(vars[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the full namespaced registry ID for standalone item `k`.
+@budget(max_heap_allocs: 0)
+pub fn item_full_id(k: FwItemKind) -> str {
+    match k {
+        .PocketWormhole => "fwaystones:pocket_wormhole",
+        .AbyssWatcher => "fwaystones:abyss_watcher",
+        .WaystoneScroll => "fwaystones:waystone_scroll",
+        .LocalVoid => "fwaystones:local_void",
+        .VoidTotem => "fwaystones:void_totem",
+        .ScrollOfInfiniteKnowledge => "fwaystones:scroll_of_infinite_knowledge",
+        .WaystoneDebugger => "fwaystones:waystone_debugger",
+    }
+}
+
+/// Returns the canonical `xxh64` hash for standalone item `k`.
+pub fn item_hash(k: FwItemKind) -> u64 {
+    content.id_hash_full(item_full_id(k))
+}
+
+/// Resolves a canonical `xxh64` item hash to `FwItemKind`.
+pub fn item_kind_from_hash(h: u64) -> Option<FwItemKind> {
+    if h == 0u64 {
+        return .None
+    }
+    if h == item_hash(.PocketWormhole) { return .Some(.PocketWormhole) }
+    if h == item_hash(.AbyssWatcher) { return .Some(.AbyssWatcher) }
+    if h == item_hash(.WaystoneScroll) { return .Some(.WaystoneScroll) }
+    if h == item_hash(.LocalVoid) { return .Some(.LocalVoid) }
+    if h == item_hash(.VoidTotem) { return .Some(.VoidTotem) }
+    if h == item_hash(.ScrollOfInfiniteKnowledge) { return .Some(.ScrollOfInfiniteKnowledge) }
+    if h == item_hash(.WaystoneDebugger) { return .Some(.WaystoneDebugger) }
+    .None
+}
+
+/// Converts a `Facing` to its lowercase blockstate property string.
+@budget(max_heap_allocs: 0)
+pub fn facing_name(f: Facing) -> str {
+    match f {
+        .North => "north",
+        .South => "south",
+        .West => "west",
+        .East => "east",
+    }
+}
+
+/// Converts a `Facing` to its compact ordinal (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn facing_to_u8(f: Facing) -> u8 {
+    match f {
+        .North => 0u8,
+        .South => 1u8,
+        .West => 2u8,
+        .East => 3u8,
+    }
+}
+
+/// Converts a compact ordinal (`0..=3`) to a `Facing`.
+@budget(max_heap_allocs: 0)
+pub fn facing_from_u8(raw: u8) -> Option<Facing> {
+    match raw {
+        0u8 => .Some(.North),
+        1u8 => .Some(.South),
+        2u8 => .Some(.West),
+        3u8 => .Some(.East),
+        _ => .None,
+    }
+}
+
+/// Converts a Minecraft 3D face index (`2=north, 3=south, 4=west, 5=east`) to `Facing`.
+@budget(max_heap_allocs: 0)
+pub fn facing_from_mc_dir(dir: u8) -> Facing {
+    match dir {
+        2u8 => .North,
+        3u8 => .South,
+        4u8 => .West,
+        5u8 => .East,
+        _ => .North,
+    }
+}
+
+/// Returns the Minecraft 3D face index (`2..=5`) for `f`.
+@budget(max_heap_allocs: 0)
+pub fn facing_to_mc_dir(f: Facing) -> u8 {
+    match f {
+        .North => 2u8,
+        .South => 3u8,
+        .West => 4u8,
+        .East => 5u8,
+    }
+}
+
+/// Computes the opposite horizontal facing of a player's yaw in degrees (matches `getHorizontalDirection().getOpposite()`).
+@budget(max_heap_allocs: 0)
+pub fn facing_opposite_from_yaw(yaw: f32) -> Facing {
+    if !std.f32.is_finite(yaw) {
+        return .North
+    }
+    let idx_f: f32 = std.f32.floor(yaw / 90.0f32 + 0.5f32)
+    let rem: i32 = idx_f.to_i32() & 3i32
+    // Player looking: 0=South, 1=West, 2=North, 3=East -> opposite:
+    match rem {
+        0i32 => .North,
+        1i32 => .East,
+        2i32 => .South,
+        _ => .West,
+    }
+}
+
+/// Extracts `Facing` from a canonical block-state string containing `facing=<dir>`.
+pub fn facing_from_state_name(name: str) -> Option<Facing> {
+    if name.contains("facing=north") { return .Some(.North) }
+    if name.contains("facing=south") { return .Some(.South) }
+    if name.contains("facing=west") { return .Some(.West) }
+    if name.contains("facing=east") { return .Some(.East) }
+    .None
+}
+
+/// Formats the canonical 6-property waystone blockstate string (properties sorted alphabetically).
+pub fn format_waystone_state_name(
+    v: WaystoneVariant,
+    facing: Facing,
+    upper: bool,
+    active: bool,
+    mossy: bool,
+    generated: bool,
+    waterlogged: bool,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str(variant_full_id(v))
+    b.push_str("[active=")
+    b.push_str(if active { "true" } else { "false" })
+    b.push_str(",facing=")
+    b.push_str(facing_name(facing))
+    b.push_str(",generated=")
+    b.push_str(if generated { "true" } else { "false" })
+    b.push_str(",half=")
+    b.push_str(if upper { "upper" } else { "lower" })
+    b.push_str(",mossy=")
+    b.push_str(if mossy { "true" } else { "false" })
+    b.push_str(",waterlogged=")
+    b.push_str(if waterlogged { "true" } else { "false" })
+    b.push_byte(']')
+    b.to_str() ?? ""
+}
+
+/// Formats the 3-property built-in waystone blockstate string (`active`, `facing`, `waterlogged`).
+pub fn format_waystone_base_state_name(
+    v: WaystoneVariant,
+    facing: Facing,
+    active: bool,
+    waterlogged: bool,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str(variant_full_id(v))
+    b.push_str("[active=")
+    b.push_str(if active { "true" } else { "false" })
+    b.push_str(",facing=")
+    b.push_str(facing_name(facing))
+    b.push_str(",waterlogged=")
+    b.push_str(if waterlogged { "true" } else { "false" })
+    b.push_byte(']')
+    b.to_str() ?? ""
+}
+
+/// Builds a `resource.ResourceStack` suitable for `WorldWrite.drop_item`, preserving `meta_id` via folded `id28` when non-zero.
+pub fn make_drop_stack(full_item_hash: u64, meta_id: u32, amount: i64) -> resource.ResourceStack {
+    if meta_id == 0u32 {
+        return resource.stack_new(resource.key_from_bits(full_item_hash), amount)
+    }
+    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, full_item_hash)
+    match content.canonical_to_resource_key_bits(ck, meta_id) {
+        .Some(bits) => resource.stack_new(resource.key_from_bits(bits), amount),
+        .None => resource.stack_new(resource.key_from_bits(full_item_hash), amount),
+    }
+}
+
+/// Builds a `marrow.StackHandle` for `WorldWrite.set_player_slot` with raw `xxh64` item hash and `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn make_slot_stack(full_item_hash: u64, amount: i64, meta_id: u32) -> marrow.StackHandle {
+    if full_item_hash == 0u64 || amount <= 0i64 {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: resource.key_from_bits(full_item_hash)
+        amount
+        aux_val: meta_id.to_u64()
+    }
+}
+
+/// Extracts the `meta_id` from a mirrored `marrow.StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn stack_meta_id(sh: marrow.StackHandle) -> u32 {
+    (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Returns `true` when `sh` matches canonical item hash `full_item_hash` (raw or folded).
+pub fn stack_matches_item(sh: marrow.StackHandle, full_item_hash: u64) -> bool {
+    if marrow.stack_handle_is_empty(sh) || full_item_hash == 0u64 {
+        return false
+    }
+    if sh.key.bits == full_item_hash {
+        return true
+    }
+    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, full_item_hash)
+    content.canonical_matches_resource_key(ck, sh.key.bits)
+}
+
+/// Returns the live `ai.EntityId` encoding for a Minecraft player entity ID (`(1 << 32) | pid`).
+@budget(max_heap_allocs: 0)
+pub fn live_player_entity_id(player_id: u32) -> ai.EntityId {
+    if player_id == 0u32 {
+        return ai.ENTITY_NULL
+    }
+    ai.EntityId { bits: (1u64 << 32u64) | player_id.to_u64() }
+}
+
+/// Normalizes a config item string (adding `minecraft:` when no colon is present); returns `""` for `"none"` or empty.
+pub fn normalize_item_id(raw: str) -> str {
+    let t: str = raw.trim()
+    if t.is_empty() || t == "none" || t == "minecraft:air" || t == "air" {
+        return ""
+    }
+    if t.contains(":") {
+        return t
+    }
+    "minecraft:${t}"
+}
+
+/// Returns the canonical `xxh64` hash of a vanilla or mod sound event ID.
+pub fn sound_hash(id: str) -> u64 {
+    content.id_hash_full(id)
+}
+
+/// Vanilla sound event ID: enderman teleport.
+pub const SND_ENDERMAN_TELEPORT: str = "minecraft:entity.enderman.teleport"
+/// Vanilla sound event ID: glass break (Abyss Watcher shatter).
+pub const SND_GLASS_BREAK: str = "minecraft:block.glass.break"
+/// Vanilla sound event ID: beacon power select (waystone claimed/activated).
+pub const SND_BEACON_POWER_SELECT: str = "minecraft:block.beacon.power_select"
+/// Vanilla sound event ID: amethyst cluster hit (waystone claimed/activated).
+pub const SND_AMETHYST_HIT: str = "minecraft:block.amethyst_cluster.hit"
+/// Vanilla sound event ID: amethyst cluster break (waystone owner revoked).
+pub const SND_AMETHYST_BREAK: str = "minecraft:block.amethyst_cluster.break"
+/// Vanilla sound event ID: ender eye death (waystone owner revoked).
+pub const SND_ENDER_EYE_DEATH: str = "minecraft:entity.ender_eye.death"
+/// Vanilla sound event ID: totem of undying use (Void Totem revive).
+pub const SND_TOTEM_USE: str = "minecraft:item.totem.use"
+/// Vanilla sound event ID: UI button click.
+pub const SND_UI_CLICK: str = "minecraft:ui.button.click"
+/// Vanilla sound event ID: anvil break (forget waystone).
+pub const SND_ANVIL_BREAK: str = "minecraft:block.anvil.break"
+
+/// Vanilla item ID: vine (applies `mossy=true`).
+pub const ITEM_VINE: str = "minecraft:vine"
+/// Vanilla item ID: shears (removes `mossy=true` and drops 1 vine).
+pub const ITEM_SHEARS: str = "minecraft:shears"
+/// Vanilla item ID: experience bottle (GUI icon for `CostType.Level`).
+pub const ITEM_XP_BOTTLE: str = "minecraft:experience_bottle"
+/// Vanilla damage type ID: magic (used by `CostType.Health`).
+pub const DMG_MAGIC: str = "minecraft:magic"
+/// Vanilla status effect ID: regeneration (Void Totem revive).
+pub const EFF_REGENERATION: str = "minecraft:regeneration"
+/// Vanilla status effect ID: absorption (Void Totem revive).
+pub const EFF_ABSORPTION: str = "minecraft:absorption"
+/// Vanilla status effect ID: fire resistance (Void Totem revive).
+pub const EFF_FIRE_RESISTANCE: str = "minecraft:fire_resistance"
+
+/// Returns the default dimension name for compact vanilla dimension IDs (`0`, `-1`, `1`).
+pub fn fallback_dimension_name(dim: i32) -> str {
+    if dim == 0i32 { return "minecraft:overworld" }
+    if dim == -1i32 { return "minecraft:the_nether" }
+    if dim == 1i32 { return "minecraft:the_end" }
+    "marrow:dim_${dim}"
+}

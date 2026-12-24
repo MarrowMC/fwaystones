@@ -1,0 +1,998 @@
+namespace fwaystones
+
+// Native Minecraft pixel-art GUI for Wraith Waystones:
+// - `WaystoneBlockScreen` (list page + config page, classic `#C6C6C6` light stone)
+// - `PocketWormholeScreen` (dark slate + crisp abyssal purple accent)
+// - `AbyssScreen` (dark slate + crisp abyssal purple accent)
+//
+// Strictly integer-pixel snapped (`0px` radius, 9-slice bevels, single recessed
+// list well, chunky scrollbar, pixel-art icons, zero rounded pills, zero
+// Mojang-derived GUI textures). Publishes HUD exclusion rect via `Ui.r#region`.
+
+/// Panel width in logical GUI pixels (snapped to `gui_scale`).
+pub const GUI_PANEL_W: f32 = 196.0f32
+/// Panel height in logical GUI pixels (snapped to `gui_scale`).
+pub const GUI_PANEL_H: f32 = 184.0f32
+/// Number of visible waystone rows in the recessed list well (matches upstream `5`).
+pub const GUI_VISIBLE_ROWS: u64 = 5u64
+/// Height of each waystone row in logical GUI pixels (matches upstream `18`).
+pub const GUI_ROW_H: f32 = 18.0f32
+
+/// Widget ID for the waystone list search box.
+pub const GUI_ID_SEARCH: str = "fwaystones.search"
+/// Widget ID for the config-page rename box.
+pub const GUI_ID_RENAME: str = "fwaystones.rename"
+
+/// Active page inside `WaystoneBlockScreen`.
+@derive(Copy, Eq)
+pub enum WaystonePage {
+    /// Scrollable/searchable waystone destination list.
+    Waystones
+    /// Per-waystone and per-player config page (owner, visibility, global, rename).
+    Config
+}
+
+/// Session-only client UI state (NEVER persisted to disk or `Save.cfg_set`).
+@derive(Eq)
+pub struct ClientUiState {
+    /// Currently open screen kind (`.None` when closed).
+    pub screen: ScreenKind
+    /// Active page when `screen == .Waystone`.
+    pub page: WaystonePage
+    /// Source waystone ID when `screen == .Waystone`.
+    pub current_id: WaystoneId
+    /// Server-reported edit permission for `current_id`.
+    pub can_edit: bool
+    /// Server-reported global-toggle permission for `current_id`.
+    pub can_toggle_global: bool
+    /// Current search filter text.
+    pub search_text: str
+    /// Current rename input draft text.
+    pub rename_text: str
+    /// First visible row index in the filtered list.
+    pub scroll_row: u64
+    /// True while either the search or rename text box holds keyboard focus.
+    pub text_focused: bool
+    /// One-shot request to focus the active text field on the next frame (when `autofocus_fields` is on).
+    pub want_focus_field: bool
+    /// One-shot request to clear focus on the next frame (first step of two-step `Escape`).
+    pub want_blur_field: bool
+    /// True once the host has acknowledged `gui_screen_open()` for this open session.
+    pub saw_host_screen: bool
+    /// Grace ticks before closing when `gui_screen_open()` has not yet flipped true.
+    pub open_grace_ticks: u8
+    /// Previous-frame `Escape` key state for edge detection.
+    pub prev_esc_down: bool
+    /// True after consuming an `Escape` tap in the current tick.
+    pub esc_tap_latched: bool
+    /// Tick on which `esc_tap_latched` was set.
+    pub esc_tap_tick: u64
+    /// Previous-frame `E` key state for edge detection.
+    pub prev_e_down: bool
+    /// True after consuming an `E` tap in the current tick.
+    pub e_tap_latched: bool
+    /// Tick on which `e_tap_latched` was set.
+    pub e_tap_tick: u64
+    /// Short transient status/error banner shown inside the open GUI.
+    pub status_text: str
+    /// Remaining ticks to display `status_text`.
+    pub status_ticks: u16
+}
+
+/// Creates a clean closed `ClientUiState`.
+pub fn ClientUiState.new() -> ClientUiState {
+    ClientUiState {
+        screen: .None
+        page: .Waystones
+        current_id: waystone_id_zero()
+        can_edit: false
+        can_toggle_global: false
+        search_text: ""
+        rename_text: ""
+        scroll_row: 0u64
+        text_focused: false
+        want_focus_field: false
+        want_blur_field: false
+        saw_host_screen: false
+        open_grace_ticks: 0u8
+        prev_esc_down: false
+        esc_tap_latched: false
+        esc_tap_tick: 0u64
+        prev_e_down: false
+        e_tap_latched: false
+        e_tap_tick: 0u64
+        status_text: ""
+        status_ticks: 0u16
+    }
+}
+
+/// Resets all open-screen state (called on close, `on_world_load`, and `on_shutdown`).
+pub fn ui_clear_screen(mut ui_st: ClientUiState) {
+    ui_st.screen = .None
+    ui_st.page = .Waystones
+    ui_st.current_id = waystone_id_zero()
+    ui_st.can_edit = false
+    ui_st.can_toggle_global = false
+    ui_st.search_text = ""
+    ui_st.rename_text = ""
+    ui_st.scroll_row = 0u64
+    ui_st.text_focused = false
+    ui_st.want_focus_field = false
+    ui_st.want_blur_field = false
+    ui_st.saw_host_screen = false
+    ui_st.open_grace_ticks = 0u8
+    ui_st.status_text = ""
+    ui_st.status_ticks = 0u16
+}
+
+/// Action emitted by a single `draw_waystone_gui` frame for `hooks.blood` to execute.
+@derive(Eq)
+pub enum GuiAction {
+    /// No action this frame.
+    None
+    /// Close the open screen and sync prefs.
+    Close
+    /// Teleport to `target` using `source`.
+    Teleport { pub target: WaystoneId, pub source: TeleportSource }
+    /// Forget non-global waystone `id`.
+    Forget { pub id: WaystoneId }
+    /// Rename `current_id` to `name`.
+    Rename { pub id: WaystoneId, pub name: str }
+    /// Toggle global mode on `id`.
+    ToggleGlobal { pub id: WaystoneId }
+    /// Revoke ownership on `id`.
+    RemoveOwner { pub id: WaystoneId }
+    /// Persist/send updated `PlayerPrefs`.
+    SyncPrefs { pub prefs: PlayerPrefs }
+}
+
+/// Computes the centered, integer-snapped panel rectangle for viewport `(vw, vh)`.
+@budget(max_heap_allocs: 0)
+pub fn gui_panel_rect(vw: f32, vh: f32) -> marrow.Rect {
+    let w: f32 = if vw > 0.0f32 { vw } else { 640.0f32 }
+    let h: f32 = if vh > 0.0f32 { vh } else { 360.0f32 }
+    let x: f32 = std.f32.floor((w - GUI_PANEL_W) * 0.5f32)
+    let y: f32 = std.f32.floor((h - GUI_PANEL_H) * 0.5f32)
+    marrow.rect(if x < 0.0f32 { 0.0f32 } else { x }, if y < 0.0f32 { 0.0f32 } else { y }, GUI_PANEL_W, GUI_PANEL_H)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn solid_style(rgba: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: rgba
+        rgba1: rgba
+        radius_px: 0u8
+        border_half_px: 0u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: 0u8
+    }
+}
+
+priv fn fill_rect(x: f32, y: f32, w: f32, h: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(marrow.rect(x, y, w, h), solid_style(rgba))
+}
+
+priv fn draw_inset_box(x: f32, y: f32, w: f32, h: f32, bg: u32, tl: u32, br: u32) needs { marrow.Ui } {
+    fill_rect(x, y, w, h, bg)
+    fill_rect(x, y, w, 1.0f32, tl)
+    fill_rect(x, y, 1.0f32, h, tl)
+    fill_rect(x, y + h - 1.0f32, w, 1.0f32, br)
+    fill_rect(x + w - 1.0f32, y, 1.0f32, h, br)
+}
+
+priv fn draw_bevel_btn_bg(x: f32, y: f32, w: f32, h: f32, fill: u32, tl: u32, br: u32, outline: u32) needs { marrow.Ui } {
+    fill_rect(x, y, w, h, outline)
+    fill_rect(x + 1.0f32, y + 1.0f32, w - 2.0f32, h - 2.0f32, fill)
+    fill_rect(x + 1.0f32, y + 1.0f32, w - 2.0f32, 1.0f32, tl)
+    fill_rect(x + 1.0f32, y + 1.0f32, 1.0f32, h - 2.0f32, tl)
+    fill_rect(x + 1.0f32, y + h - 2.0f32, w - 2.0f32, 1.0f32, br)
+    fill_rect(x + w - 2.0f32, y + 1.0f32, 1.0f32, h - 2.0f32, br)
+}
+
+// Crisp clean-room 9x9 pixel-art cost icons (no Mojang texture reuse).
+priv fn draw_cost_icon_px(kind: CostType, x: f32, y: f32) needs { marrow.Ui } {
+    match kind {
+        .Health => {
+            // 9x9 pixel heart
+            fill_rect(x + 1.0f32, y + 1.0f32, 3.0f32, 3.0f32, 0xD92B2BFFu32)
+            fill_rect(x + 5.0f32, y + 1.0f32, 3.0f32, 3.0f32, 0xD92B2BFFu32)
+            fill_rect(x + 1.0f32, y + 3.0f32, 7.0f32, 2.0f32, 0xD92B2BFFu32)
+            fill_rect(x + 2.0f32, y + 5.0f32, 5.0f32, 1.0f32, 0xB01C1CFFu32)
+            fill_rect(x + 3.0f32, y + 6.0f32, 3.0f32, 1.0f32, 0xB01C1CFFu32)
+            fill_rect(x + 4.0f32, y + 7.0f32, 1.0f32, 1.0f32, 0x8A1212FFu32)
+            fill_rect(x + 2.0f32, y + 2.0f32, 1.0f32, 1.0f32, 0xFF9E9EFFu32)
+        },
+        .Hunger => {
+            // 9x9 pixel drumstick
+            fill_rect(x + 1.0f32, y + 1.0f32, 5.0f32, 5.0f32, 0xA85828FFu32)
+            fill_rect(x + 2.0f32, y + 2.0f32, 3.0f32, 2.0f32, 0xD47A3EFFu32)
+            fill_rect(x + 5.0f32, y + 5.0f32, 2.0f32, 2.0f32, 0xE8E2D0FFu32)
+            fill_rect(x + 6.0f32, y + 6.0f32, 2.0f32, 2.0f32, 0xE8E2D0FFu32)
+        },
+        .Experience => {
+            // 9x9 pixel XP orb
+            fill_rect(x + 2.0f32, y + 1.0f32, 5.0f32, 7.0f32, 0x3A8F1EFFu32)
+            fill_rect(x + 1.0f32, y + 2.0f32, 7.0f32, 5.0f32, 0x3A8F1EFFu32)
+            fill_rect(x + 2.0f32, y + 2.0f32, 5.0f32, 5.0f32, 0x8CE62EFFu32)
+            fill_rect(x + 3.0f32, y + 3.0f32, 3.0f32, 3.0f32, 0xE8FF78FFu32)
+        },
+        .None => {
+            // 9x9 pixel emerald-teal ring (free)
+            fill_rect(x + 2.0f32, y + 1.0f32, 5.0f32, 7.0f32, 0x1E8C68FFu32)
+            fill_rect(x + 3.0f32, y + 2.0f32, 3.0f32, 5.0f32, 0x62E0B0FFu32)
+            fill_rect(x + 4.0f32, y + 3.0f32, 1.0f32, 3.0f32, 0x1E8C68FFu32)
+        },
+        _ => {},
+    }
+}
+
+priv fn draw_gear_icon(x: f32, y: f32, col: u32, hole: u32) needs { marrow.Ui } {
+    fill_rect(x + 3.0f32, y + 0.0f32, 2.0f32, 8.0f32, col)
+    fill_rect(x + 0.0f32, y + 3.0f32, 8.0f32, 2.0f32, col)
+    fill_rect(x + 1.0f32, y + 1.0f32, 6.0f32, 6.0f32, col)
+    fill_rect(x + 3.0f32, y + 3.0f32, 2.0f32, 2.0f32, hole)
+}
+
+priv fn draw_lock_icon(x: f32, y: f32, locked: bool, col: u32) needs { marrow.Ui } {
+    // Shackle
+    fill_rect(x + 2.0f32, y + 0.0f32, 3.0f32, 1.0f32, col)
+    fill_rect(x + 1.0f32, y + 1.0f32, 1.0f32, 3.0f32, col)
+    if locked {
+        fill_rect(x + 5.0f32, y + 1.0f32, 1.0f32, 3.0f32, col)
+    } else {
+        fill_rect(x + 5.0f32, y + 1.0f32, 1.0f32, 1.0f32, col)
+    }
+    // Body
+    fill_rect(x + 0.0f32, y + 4.0f32, 7.0f32, 5.0f32, col)
+    fill_rect(x + 3.0f32, y + 6.0f32, 1.0f32, 2.0f32, 0x18181CFFu32)
+}
+
+priv fn draw_x_icon(x: f32, y: f32, col: u32) needs { marrow.Ui } {
+    fill_rect(x + 0.0f32, y + 0.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 4.0f32, y + 0.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 1.0f32, y + 1.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 3.0f32, y + 1.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 2.0f32, y + 2.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 1.0f32, y + 3.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 3.0f32, y + 3.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 0.0f32, y + 4.0f32, 1.0f32, 1.0f32, col)
+    fill_rect(x + 4.0f32, y + 4.0f32, 1.0f32, 1.0f32, col)
+}
+
+priv fn draw_globe_dot(x: f32, y: f32, is_global: bool) needs { marrow.Ui } {
+    let col: u32 = if is_global { 0x38B6FFFFu32 } else { 0x7A7A7AFFu32 }
+    let hi: u32 = if is_global { 0xA8E4FFFFu32 } else { 0xAAAAAAFFu32 }
+    fill_rect(x + 1.0f32, y, 3.0f32, 5.0f32, col)
+    fill_rect(x, y + 1.0f32, 5.0f32, 3.0f32, col)
+    fill_rect(x + 1.0f32, y + 1.0f32, 1.0f32, 1.0f32, hi)
+}
+
+priv fn draw_search_mode_icon(s: SearchType, x: f32, y: f32, col: u32) needs { marrow.Ui } {
+    match s {
+        .Contains => {
+            // Crisp 8x8 pixel magnifying glass
+            fill_rect(x + 1.0f32, y + 0.0f32, 3.0f32, 1.0f32, col)
+            fill_rect(x + 0.0f32, y + 1.0f32, 1.0f32, 3.0f32, col)
+            fill_rect(x + 4.0f32, y + 1.0f32, 1.0f32, 3.0f32, col)
+            fill_rect(x + 1.0f32, y + 4.0f32, 3.0f32, 1.0f32, col)
+            fill_rect(x + 4.0f32, y + 4.0f32, 1.0f32, 1.0f32, col)
+            fill_rect(x + 5.0f32, y + 5.0f32, 1.0f32, 1.0f32, col)
+            fill_rect(x + 6.0f32, y + 6.0f32, 2.0f32, 2.0f32, col)
+        },
+        .ContainsSubsequence => {
+            // Three spaced pixels with underline (subsequence)
+            fill_rect(x + 0.0f32, y + 2.0f32, 2.0f32, 2.0f32, col)
+            fill_rect(x + 3.0f32, y + 2.0f32, 2.0f32, 2.0f32, col)
+            fill_rect(x + 6.0f32, y + 2.0f32, 2.0f32, 2.0f32, col)
+            fill_rect(x + 0.0f32, y + 6.0f32, 8.0f32, 1.0f32, col)
+        },
+        .StartsWith => {
+            // Left anchor bar + right arrow (prefix)
+            fill_rect(x + 0.0f32, y + 1.0f32, 2.0f32, 6.0f32, col)
+            fill_rect(x + 3.0f32, y + 3.0f32, 4.0f32, 2.0f32, col)
+            fill_rect(x + 5.0f32, y + 2.0f32, 1.0f32, 4.0f32, col)
+            fill_rect(x + 7.0f32, y + 3.0f32, 1.0f32, 2.0f32, col)
+        },
+    }
+}
+
+priv fn search_mode_tooltip(s: SearchType) -> str {
+    match s {
+        .Contains => "Search anywhere in name (exact match)",
+        .ContainsSubsequence => "Search for subsequence of letters",
+        .StartsWith => "Search at start of name",
+    }
+}
+
+priv fn cost_label_text(cost_cfg: CostSettings) -> str {
+    match cost_cfg.cost_type {
+        .Health => "Half-Hearts: ${cost_cfg.base_cost}",
+        .Hunger => "Hunger: ${cost_cfg.base_cost}",
+        .Experience => "XP: ${cost_cfg.base_cost}",
+        .Level => "Level(s): ${cost_cfg.base_cost}",
+        .Item => {
+            let short: str = short_item_label(cost_cfg.cost_item)
+            "${short}: ${cost_cfg.base_cost}"
+        },
+        .None => "Free",
+    }
+}
+
+priv fn short_item_label(id: str) -> str {
+    let parts: Vec<str> = id.split(":")
+    let path: str = if parts.len() == 2u64 { parts[1u64].clone() } else { id.clone() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len())
+    let cap_next: bool = true
+    let i: u64 = 0u64
+    while i < path.len() {
+        let c: u8 = path.byte(i)
+        if c == '_' {
+            b.push_byte(' ')
+            cap_next = true
+        } else if cap_next && c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32u8)
+            cap_next = false
+        } else {
+            b.push_byte(c)
+            cap_next = false
+        }
+        i += 1u64
+    }
+    b.to_str() ?? "Items"
+}
+
+priv fn truncate_to_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let byte_end: u64 = 0u64
+    let n: u64 = s.len()
+    while byte_end < n && count < max_chars {
+        let dec: std.text.Decoded = std.text.decode_char(s, byte_end)
+        if dec.len == 0u64 {
+            break
+        }
+        byte_end += dec.len
+        count += 1u64
+    }
+    if byte_end >= n { s.clone() } else { s[0u64..byte_end].clone() }
+}
+
+priv fn icon_button(
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    dark: bool,
+    enabled: bool,
+    accent: bool,
+) -> marrow.Interaction needs { marrow.Ui } {
+    let inter: marrow.Interaction = marrow.Ui.sense_ex(id, .Button, label, 0.0f32, accent, enabled, r)
+    let outline: u32 = if !enabled {
+        0x222226FFu32
+    } else if inter.hovered {
+        if dark { 0xD28CE0FFu32 } else { 0xFFFFFFFFu32 }
+    } else {
+        0x141418FFu32
+    }
+    let fill: u32 = if !enabled {
+        if dark { 0x26292EFFu32 } else { 0x7E7E7EFFu32 }
+    } else if inter.held {
+        if dark { 0x4E2858FFu32 } else { 0x6E6556FFu32 }
+    } else if inter.hovered {
+        if dark { 0x6D397AFFu32 } else { 0xB894B8FFu32 }
+    } else if accent {
+        if dark { 0x563063FFu32 } else { 0x8EA8C4FFu32 }
+    } else {
+        if dark { 0x363D45FFu32 } else { 0x9C927EFFu32 }
+    }
+    let tl: u32 = if inter.held || !enabled {
+        if dark { 0x1E2024FFu32 } else { 0x555555FFu32 }
+    } else {
+        if dark { 0x5C6670FFu32 } else { 0xD8D0C0FFu32 }
+    }
+    let br: u32 = if inter.held || !enabled {
+        if dark { 0x454C54FFu32 } else { 0xB0B0B0FFu32 }
+    } else {
+        if dark { 0x1B1E22FFu32 } else { 0x4D463BFFu32 }
+    }
+    draw_bevel_btn_bg(r.x, r.y, r.w, r.h, fill, tl, br, outline)
+    inter
+}
+
+/// Renders the active `fwaystones` screen (if any) and returns the triggered `GuiAction`.
+pub fn draw_waystone_gui(
+    mut ui_st: ClientUiState,
+    mut rng: u64,
+    waystones: [WaystoneRecord],
+    discovered: [WaystoneId],
+    prefs: PlayerPrefs,
+    cfg: FwConfig,
+    player_pos: marrow.Vec3d,
+    player_dim_name: str,
+    shift_down: bool,
+    scroll_delta: f32,
+) -> GuiAction needs { marrow.Ui } {
+    if ui_st.screen == .None {
+        ui_st.text_focused = false
+        return .None
+    }
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let sw: f32 = if vw > 0.0f32 { vw } else { 640.0f32 }
+    let sh: f32 = if vh > 0.0f32 { vh } else { 360.0f32 }
+
+    // Capture mouse and draw crisp translucent backdrop so clicks never reach the 3D world.
+    marrow.Ui.capture_mouse()
+    marrow.Ui.push_layer(.Bg)
+    fill_rect(0.0f32, 0.0f32, sw, sh, 0x0000_0099u32)
+    marrow.Ui.pop_layer()
+
+    let is_dark: bool = ui_st.screen == .AbyssWatcher || ui_st.screen == .PocketWormhole
+    let th: kit_vanilla.VanillaTheme = if is_dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+
+    let panel: marrow.Rect = gui_panel_rect(sw, sh)
+    let px: f32 = panel.x
+    let py: f32 = panel.y
+
+    // Register HUD exclusion rect so JEI and other overlays never draw over our panel.
+    marrow.Ui.r#region("fwaystones.panel_excl", panel, true)
+
+    // Resolve current waystone when viewing a physical waystone block.
+    let cur_idx: Option<u64> = if ui_st.screen == .Waystone {
+        find_ws_idx(waystones, ui_st.current_id)
+    } else {
+        .None
+    }
+    if ui_st.screen == .Waystone && (cur_idx is .None) {
+        return .Close
+    }
+
+    let title: str = match ui_st.screen {
+        .Waystone => {
+            if ui_st.page == .Config {
+                ""
+            } else if cur_idx is .Some(ci) {
+                waystones[ci].name.clone()
+            } else {
+                "Waystones"
+            }
+        },
+        .PocketWormhole => "Pocket Wormhole",
+        .AbyssWatcher => "Abyss Watcher",
+        .None => "",
+    }
+
+    // Main beveled 9-slice Minecraft stone/dark-slate panel.
+    kit_vanilla.container_panel_sdk(th, "fwaystones.panel", "", panel)
+
+    // Subtle dark-void inner rim on Abyss Watcher / Pocket Wormhole for distinct identity.
+    if is_dark {
+        let rim: u32 = if ui_st.screen == .PocketWormhole { 0x6F3C8CFFu32 } else { 0x8A3B8EFFu32 }
+        fill_rect(px + 3.0f32, py + 3.0f32, panel.w - 6.0f32, 1.0f32, rim)
+        fill_rect(px + 3.0f32, py + panel.h - 4.0f32, panel.w - 6.0f32, 1.0f32, rim)
+    }
+
+    // Apply queued focus/blur transitions before calling `Ui.text_edit`.
+    if ui_st.want_blur_field {
+        marrow.Ui.set_focus(0u64)
+        ui_st.want_blur_field = false
+    } else if ui_st.want_focus_field {
+        let target_id: str = if ui_st.screen == .Waystone && ui_st.page == .Config {
+            "mod:fwaystones/fwaystones.rename"
+        } else {
+            "mod:fwaystones/fwaystones.search"
+        }
+        let id_bytes: Vec<u8> = std.bytes.of_str(target_id)
+        marrow.Ui.set_focus(prim.id_hash_full(id_bytes.view_of()))
+        ui_st.want_focus_field = false
+    }
+
+    let action: GuiAction = .None
+    let tip_title: str = ""
+    let tip_sub: str = ""
+
+    // Close [X] button at top-right corner of every screen.
+    let close_r: marrow.Rect = marrow.rect(px + panel.w - 19.0f32, py + 6.0f32, 13.0f32, 13.0f32)
+    let close_i: marrow.Interaction = icon_button("fwaystones.btn_close", "Close", close_r, is_dark, true, false)
+    draw_x_icon(close_r.x + 4.0f32, close_r.y + 4.0f32, if is_dark { 0xE8E0ECFFu32 } else { 0x26201BFFu32 })
+    if close_i.clicked {
+        return .Close
+    }
+    if close_i.hovered {
+        tip_title = "Close"
+    }
+
+    if ui_st.screen == .Waystone && ui_st.page == .Config {
+        let .Some(ci) = cur_idx else { return .Close }
+        let res: (GuiAction, str, str) = draw_config_page(
+            mut ui_st,
+            mut rng,
+            th,
+            px,
+            py,
+            waystones[ci],
+            prefs,
+        )
+        action = res.0
+        if !res.1.is_empty() {
+            tip_title = res.1
+            tip_sub = res.2
+        }
+    } else {
+        // Title label (flat dark ink on light stone, crisp lavender-purple with shadow on dark slate).
+        let title_col: u32 = if is_dark { 0xD88CE2FFu32 } else { 0x383838FFu32 }
+        kit_vanilla.mc_label_styled_sdk("fwaystones.title", title, px + 10.0f32, py + 8.0f32, 1.0f32, title_col, is_dark)
+
+        // Config gear button on WaystoneBlockScreen.
+        if ui_st.screen == .Waystone {
+            let cfg_r: marrow.Rect = marrow.rect(px + panel.w - 35.0f32, py + 6.0f32, 14.0f32, 13.0f32)
+            let cfg_i: marrow.Interaction = icon_button("fwaystones.btn_config", "Config", cfg_r, false, true, false)
+            draw_gear_icon(cfg_r.x + 3.0f32, cfg_r.y + 2.0f32, 0x2A2520FFu32, 0xB8B0A0FFu32)
+            if cfg_i.clicked {
+                ui_st.page = .Config
+                if cur_idx is .Some(ci) {
+                    ui_st.rename_text = waystones[ci].name.clone()
+                }
+                ui_st.want_focus_field = prefs.autofocus_fields && ui_st.can_edit
+                if !ui_st.want_focus_field {
+                    ui_st.want_blur_field = true
+                }
+                ui_st.text_focused = false
+                return .None
+            }
+            if cfg_i.hovered {
+                tip_title = "Open config menu"
+            }
+        }
+
+        // Autofocus lock toggle button (left of search box).
+        let lock_r: marrow.Rect = marrow.rect(px + 10.0f32, py + 24.0f32, 14.0f32, 14.0f32)
+        let lock_i: marrow.Interaction = icon_button("fwaystones.btn_lock", "Autofocus", lock_r, is_dark, true, prefs.autofocus_fields)
+        let lock_col: u32 = if prefs.autofocus_fields { 0xF0C040FFu32 } else if is_dark { 0xB0B6BEFFu32 } else { 0x3A3A3AFFu32 }
+        draw_lock_icon(lock_r.x + 3.0f32, lock_r.y + 2.0f32, prefs.autofocus_fields, lock_col)
+        if lock_i.clicked {
+            let np: PlayerPrefs = prefs
+            np.autofocus_fields = !prefs.autofocus_fields
+            if np.autofocus_fields {
+                ui_st.want_focus_field = true
+            } else {
+                ui_st.want_blur_field = true
+            }
+            action = .SyncPrefs { prefs: np }
+        }
+        if lock_i.hovered {
+            tip_title = if prefs.autofocus_fields { "Auto select search: ON" } else { "Auto select search: OFF" }
+        }
+
+        // Search box (Ui.text_edit draws its own crisp 1px Minecraft frame; full 14px height avoids clipping).
+        let search_r: marrow.Rect = marrow.rect(px + 27.0f32, py + 24.0f32, 142.0f32, 14.0f32)
+        let sr: marrow.InputResult = marrow.Ui.text_edit(
+            GUI_ID_SEARCH,
+            ui_st.search_text,
+            "Search...",
+            MAX_SEARCH_BYTES.to_u32(),
+            search_r,
+            0u8,
+        )
+        ui_st.text_focused = sr.focused
+        if sr.right_clicked {
+            ui_st.search_text = ""
+            ui_st.scroll_row = 0u64
+        } else if sr.changed {
+            ui_st.search_text = truncate_to_chars(sr.value, MAX_WAYSTONE_NAME_CHARS)
+            ui_st.scroll_row = 0u64
+        }
+
+        // Search-type cycle button (right of search box).
+        let sm_r: marrow.Rect = marrow.rect(px + 172.0f32, py + 24.0f32, 14.0f32, 14.0f32)
+        let sm_i: marrow.Interaction = icon_button("fwaystones.btn_search_mode", "Search mode", sm_r, is_dark, true, false)
+        let badge_col: u32 = if is_dark { 0xF0E8F5FFu32 } else { 0x1E1A16FFu32 }
+        draw_search_mode_icon(prefs.search_type, sm_r.x + 3.0f32, sm_r.y + 3.0f32, badge_col)
+        if sm_i.clicked {
+            let np: PlayerPrefs = prefs
+            np.search_type = search_type_next(prefs.search_type)
+            ui_st.scroll_row = 0u64
+            action = .SyncPrefs { prefs: np }
+        }
+        if sm_i.hovered {
+            tip_title = search_mode_tooltip(prefs.search_type)
+        }
+
+        // Filter & sort waystones.
+        let cur_id: WaystoneId = if ui_st.screen == .Waystone { ui_st.current_id } else { waystone_id_zero() }
+        let filtered: Vec<u64> = filter_and_sort_waystones(waystones, discovered, prefs, ui_st.search_text, cur_id)
+        let total: u64 = filtered.len()
+        let max_scroll: u64 = if total > GUI_VISIBLE_ROWS { total - GUI_VISIBLE_ROWS } else { 0u64 }
+
+        // Mouse wheel scroll.
+        if max_scroll > 0u64 && std.f32.is_finite(scroll_delta) && scroll_delta != 0.0f32 {
+            if scroll_delta > 0.0f32 {
+                ui_st.scroll_row = if ui_st.scroll_row > 0u64 { ui_st.scroll_row - 1u64 } else { 0u64 }
+            } else {
+                ui_st.scroll_row = if ui_st.scroll_row < max_scroll { ui_st.scroll_row + 1u64 } else { max_scroll }
+            }
+        }
+        if ui_st.scroll_row > max_scroll {
+            ui_st.scroll_row = max_scroll
+        }
+
+        // Single recessed inset list well (5 rows * 18px = 90px + 2px bevel = 92px).
+        let well_r: marrow.Rect = marrow.rect(px + 27.0f32, py + 42.0f32, 142.0f32, 92.0f32)
+        let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "fwaystones.list_well", well_r)
+
+        // Chunky pixel scrollbar track on the right.
+        let track_r: marrow.Rect = marrow.rect(px + 172.0f32, py + 42.0f32, 14.0f32, 92.0f32)
+        let view_h: f32 = GUI_VISIBLE_ROWS.to_f32() * GUI_ROW_H
+        let content_h: f32 = (if total > GUI_VISIBLE_ROWS { total } else { GUI_VISIBLE_ROWS }).to_f32() * GUI_ROW_H
+        let cur_sy: f32 = ui_st.scroll_row.to_f32() * GUI_ROW_H
+        let new_sy: f32 = kit_vanilla.mc_scrollbar_sdk(th, "fwaystones.scrollbar", track_r, view_h, content_h, cur_sy)
+        if max_scroll > 0u64 && std.f32.is_finite(new_sy) {
+            let nr_f: f32 = std.f32.floor(new_sy / GUI_ROW_H + 0.5f32)
+            let nr: u64 = if nr_f <= 0.0f32 { 0u64 } else { nr_f.to_u64() }
+            ui_st.scroll_row = if nr > max_scroll { max_scroll } else { nr }
+        }
+
+        let tp_source: TeleportSource = match ui_st.screen {
+            .Waystone => .Waystone,
+            .PocketWormhole => .PocketWormhole,
+            .AbyssWatcher => .AbyssWatcher,
+            .None => .Waystone,
+        }
+
+        // Render up to 5 visible rows + matching left-side forget [x] buttons.
+        let slot: u64 = 0u64
+        while slot < GUI_VISIBLE_ROWS {
+            let list_idx: u64 = ui_st.scroll_row + slot
+            let ry: f32 = inner.y + slot.to_f32() * GUI_ROW_H
+            let fg_r: marrow.Rect = marrow.rect(px + 12.0f32, ry + 4.0f32, 10.0f32, 10.0f32)
+            if list_idx < total {
+                let wi: u64 = filtered[list_idx]
+                let wid: WaystoneId = waystones[wi].id
+                let is_cur: bool = ui_st.screen == .Waystone && waystone_id_eq(wid, ui_st.current_id)
+                let is_glb: bool = waystones[wi].is_global
+
+                // Forget button (disabled for global waystones, which cannot be forgotten).
+                let fg_id: str = "fwaystones.forget_${slot}"
+                let fg_i: marrow.Interaction = icon_button(fg_id, "Forget", fg_r, is_dark, !is_glb, false)
+                let xcol: u32 = if is_glb {
+                    0x555555FFu32
+                } else if fg_i.hovered {
+                    0xFF6B6BFFu32
+                } else if is_dark {
+                    0xD0C4D4FFu32
+                } else {
+                    0x3A2020FFu32
+                }
+                draw_x_icon(fg_r.x + 2.0f32, fg_r.y + 2.0f32, xcol)
+                if fg_i.clicked && !is_glb {
+                    if ui_st.scroll_row > 0u64 && ui_st.scroll_row + GUI_VISIBLE_ROWS >= total {
+                        ui_st.scroll_row -= 1u64
+                    }
+                    action = .Forget { id: wid }
+                }
+                if fg_i.hovered {
+                    tip_title = if is_glb { "Global waystone (cannot forget)" } else { "Forget Waystone" }
+                }
+
+                // Waystone row inside the single recessed well (flat, crisp rectangular highlight).
+                let row_r: marrow.Rect = marrow.rect(inner.x, ry, inner.w, GUI_ROW_H)
+                let row_id: str = "fwaystones.row_${slot}"
+                let row_i: marrow.Interaction = marrow.Ui.sense_ex(row_id, .Button, waystones[wi].name, 0.0f32, is_cur, !is_cur, row_r)
+                let row_bg: u32 = if is_cur {
+                    if is_dark { 0x2A2F36FFu32 } else { 0x4E473BFFu32 }
+                } else if row_i.held {
+                    if is_dark { 0x522B5EFFu32 } else { 0x6E6454FFu32 }
+                } else if row_i.hovered {
+                    if is_dark { 0x703C7DFFu32 } else { 0xBA8FBAFFu32 }
+                } else if (slot & 1u64) == 0u64 {
+                    if is_dark { 0x313842FFu32 } else { 0xA39882FFu32 }
+                } else {
+                    if is_dark { 0x2C333CFFu32 } else { 0x998E78FFu32 }
+                }
+                fill_rect(row_r.x, row_r.y, row_r.w, row_r.h, row_bg)
+                // Crisp 1px separator line between rows.
+                fill_rect(row_r.x, row_r.y + row_r.h - 1.0f32, row_r.w, 1.0f32, if is_dark { 0x1A1E24FFu32 } else { 0x5C5346FFu32 })
+                if row_i.hovered && !is_cur {
+                    fill_rect(row_r.x, row_r.y, row_r.w, 1.0f32, if is_dark { 0xE0A0EEFFu32 } else { 0xF5E6F5FFu32 })
+                }
+
+                let text_x: f32 = if is_glb {
+                    draw_globe_dot(row_r.x + 4.0f32, row_r.y + 6.0f32, true)
+                    row_r.x + 12.0f32
+                } else {
+                    row_r.x + 5.0f32
+                }
+                let name_col: u32 = if is_cur {
+                    0xB8B0A2FFu32
+                } else if is_dark {
+                    0xF0ECF4FFu32
+                } else {
+                    0x181614FFu32
+                }
+                let lbl_id: str = "fwaystones.row_lbl_${slot}"
+                marrow.Ui.push_clip(marrow.rect(row_r.x + 2.0f32, row_r.y, row_r.w - 4.0f32, row_r.h))
+                kit_vanilla.mc_label_styled_sdk(lbl_id, waystones[wi].name, text_x, row_r.y + 5.0f32, 1.0f32, name_col, is_dark || is_cur)
+                if is_cur {
+                    let here_w: f32 = marrow.Ui.measure_text("HERE", 0u8, 1.0f32, 0u8)
+                    kit_vanilla.mc_label_styled_sdk("fwaystones.row_here", "HERE", row_r.x + row_r.w - here_w - 4.0f32, row_r.y + 5.0f32, 1.0f32, 0xD8D0C0FFu32, true)
+                }
+                marrow.Ui.pop_clip()
+
+                if row_i.clicked && !is_cur {
+                    action = .Teleport { target: wid, source: tp_source }
+                }
+                if row_i.hovered {
+                    if is_cur {
+                        tip_title = "Current Waystone"
+                    } else {
+                        let c_opt: Option<i32> = compute_teleport_cost(
+                            cfg.teleportation_cost,
+                            player_pos,
+                            waystones[wi].x,
+                            waystones[wi].y,
+                            waystones[wi].z,
+                            player_dim_name,
+                            waystones[wi].dim_name,
+                        )
+                        let c_str: str = match c_opt {
+                            .Some(0i32) => "Free",
+                            .Some(v) => "${v}",
+                            .None => "Invalid",
+                        }
+                        tip_title = "Cost: ${c_str}"
+                    }
+                    if shift_down {
+                        tip_sub = "Dimension: ${waystones[wi].dim_name}"
+                    }
+                }
+            } else {
+                // Disabled empty forget button socket matching upstream visual rhythm.
+                draw_inset_box(
+                    fg_r.x, fg_r.y, fg_r.w, fg_r.h,
+                    if is_dark { 0x22262BFFu32 } else { 0x8B8B8BFFu32 },
+                    if is_dark { 0x121417FFu32 } else { 0x555555FFu32 },
+                    if is_dark { 0x3E444CFFu32 } else { 0xDFDFDFFFu32 },
+                )
+            }
+            slot += 1u64
+        }
+
+        if total == 0u64 {
+            let empty_col: u32 = if is_dark { 0x8C94A0FFu32 } else { 0xC8C0B4FFu32 }
+            kit_vanilla.mc_label_styled_sdk("fwaystones.empty", "No waystones", inner.x + 34.0f32, inner.y + 40.0f32, 1.0f32, empty_col, true)
+        }
+
+        // Cost indicator row (y + 141).
+        let cy: f32 = py + 140.0f32
+        match cfg.teleportation_cost.cost_type {
+            .Level => {
+                let iv: marrow.ItemView = marrow.ItemView { id: ITEM_XP_BOTTLE, count: 1u32, ..marrow.item_view_empty() }
+                marrow.Ui.item("fwaystones.cost_item", iv, marrow.rect(px + 12.0f32, cy, 16.0f32, 16.0f32))
+            },
+            .Item => {
+                let iv: marrow.ItemView = marrow.ItemView { id: cfg.teleportation_cost.cost_item.clone(), count: 1u32, ..marrow.item_view_empty() }
+                marrow.Ui.item("fwaystones.cost_item", iv, marrow.rect(px + 12.0f32, cy, 16.0f32, 16.0f32))
+            },
+            _ => {
+                draw_cost_icon_px(cfg.teleportation_cost.cost_type, px + 15.0f32, cy + 4.0f32)
+            },
+        }
+        let cost_col: u32 = if is_dark { 0xD88CE2FFu32 } else { 0x202020FFu32 }
+        kit_vanilla.mc_label_styled_sdk("fwaystones.cost_lbl", cost_label_text(cfg.teleportation_cost), px + 32.0f32, cy + 4.0f32, 1.0f32, cost_col, is_dark)
+
+        // Footer: status message (if active) or `Displayed waystones: N`.
+        if ui_st.status_ticks > 0u16 && !ui_st.status_text.is_empty() {
+            kit_vanilla.mc_label_styled_sdk("fwaystones.status", ui_st.status_text, px + 10.0f32, py + 164.0f32, 1.0f32, 0xFF5555FFu32, true)
+        } else {
+            let foot: str = "Displayed waystones: ${total}"
+            let foot_col: u32 = if is_dark { 0xB8C0CCFFu32 } else { 0x242424FFu32 }
+            kit_vanilla.mc_label_styled_sdk("fwaystones.count", foot, px + 10.0f32, py + 164.0f32, 1.0f32, foot_col, is_dark)
+        }
+    }
+
+    // Topmost unclipped tooltip.
+    if !tip_title.is_empty() {
+        marrow.Ui.push_layer(.Tooltip)
+        if tip_sub.is_empty() {
+            let empty_lines: [str; 0] = []
+            kit_vanilla.mc_tooltip_themed_sdk(th, "fwaystones.tip", tip_title, empty_lines)
+        } else {
+            let lines: [str; 1] = [tip_sub]
+            kit_vanilla.mc_tooltip_themed_sdk(th, "fwaystones.tip", tip_title, lines)
+        }
+        marrow.Ui.pop_layer()
+    }
+
+    action
+}
+
+priv fn draw_config_page(
+    mut ui_st: ClientUiState,
+    mut rng: u64,
+    th: kit_vanilla.VanillaTheme,
+    px: f32,
+    py: f32,
+    ws: WaystoneRecord,
+    prefs: PlayerPrefs,
+) -> (GuiAction, str, str) needs { marrow.Ui } {
+    let action: GuiAction = .None
+    let tip: str = ""
+    let tip_sub: str = ""
+
+    // Owner header.
+    let owner_str: str = if ws.owner_name.is_empty() { "No one" } else { ws.owner_name.clone() }
+    let hdr: str = "Owned by ${owner_str}"
+    kit_vanilla.mc_label_styled_sdk("fwaystones.cfg_owner", hdr, px + 10.0f32, py + 9.0f32, 1.0f32, 0x202020FFu32, false)
+
+    // Back button (next to close).
+    let back_r: marrow.Rect = marrow.rect(px + GUI_PANEL_W - 35.0f32, py + 6.0f32, 14.0f32, 13.0f32)
+    let back_i: marrow.Interaction = icon_button("fwaystones.btn_back", "Back", back_r, false, true, false)
+    kit_vanilla.mc_label_styled_sdk("fwaystones.lbl_back", "<", back_r.x + 4.0f32, back_r.y + 2.0f32, 1.0f32, 0x1E1A16FFu32, false)
+    if back_i.clicked {
+        ui_st.page = .Waystones
+        ui_st.want_focus_field = prefs.autofocus_fields
+        if !ui_st.want_focus_field {
+            ui_st.want_blur_field = true
+        }
+        ui_st.text_focused = false
+        return (.None, "", "")
+    }
+    if back_i.hovered {
+        tip = "Back to waystone list"
+    }
+
+    // Divider line.
+    fill_rect(px + 8.0f32, py + 23.0f32, GUI_PANEL_W - 16.0f32, 1.0f32, 0x888888FFu32)
+    fill_rect(px + 8.0f32, py + 24.0f32, GUI_PANEL_W - 16.0f32, 1.0f32, 0xE8E8E8FFu32)
+
+    // View discovered checkbox.
+    let vd_next: bool = kit_vanilla.mc_checkbox_sdk(
+        th,
+        "fwaystones.chk_discovered",
+        "View discovered waystones",
+        prefs.view_discovered,
+        px + 10.0f32,
+        py + 31.0f32,
+    )
+    if vd_next != prefs.view_discovered {
+        let np: PlayerPrefs = prefs
+        np.view_discovered = vd_next
+        action = .SyncPrefs { prefs: np }
+    }
+
+    // View global checkbox.
+    let vg_next: bool = kit_vanilla.mc_checkbox_sdk(
+        th,
+        "fwaystones.chk_global",
+        "View global waystones",
+        prefs.view_global,
+        px + 10.0f32,
+        py + 49.0f32,
+    )
+    if vg_next != prefs.view_global {
+        let np: PlayerPrefs = prefs
+        np.view_global = vg_next
+        action = .SyncPrefs { prefs: np }
+    }
+
+    // Divider line.
+    fill_rect(px + 8.0f32, py + 69.0f32, GUI_PANEL_W - 16.0f32, 1.0f32, 0x888888FFu32)
+    fill_rect(px + 8.0f32, py + 70.0f32, GUI_PANEL_W - 16.0f32, 1.0f32, 0xE8E8E8FFu32)
+
+    // Global toggle button & Revoke ownership button.
+    if ui_st.can_edit || ui_st.can_toggle_global {
+        let glb_lbl: str = if ws.is_global { "Global: ON" } else { "Global: OFF" }
+        let glb_r: marrow.Rect = marrow.rect(px + 10.0f32, py + 78.0f32, 84.0f32, 18.0f32)
+        if kit_vanilla.mc_button_sdk(th, "fwaystones.btn_global", glb_lbl, ui_st.can_toggle_global, glb_r) {
+            action = .ToggleGlobal { id: ws.id }
+        }
+        if marrow.Ui.hit_test(glb_r) {
+            tip = if ws.is_global { "Make waystone non-global" } else { "Make waystone global" }
+        }
+    }
+
+    if ui_st.can_edit && !uuid_is_nil(ws.owner) {
+        let rev_r: marrow.Rect = marrow.rect(px + 100.0f32, py + 78.0f32, 86.0f32, 18.0f32)
+        if kit_vanilla.mc_button_sdk(th, "fwaystones.btn_revoke", "Revoke Owner", true, rev_r) {
+            action = .RemoveOwner { id: ws.id }
+        }
+        if marrow.Ui.hit_test(rev_r) {
+            tip = "Revoke ownership"
+        }
+    }
+
+    // Coordinates & dimension info line.
+    let info: str = "${ws.x}, ${ws.y}, ${ws.z} (${ws.dim_name})"
+    marrow.Ui.push_clip(marrow.rect(px + 10.0f32, py + 104.0f32, GUI_PANEL_W - 20.0f32, 12.0f32))
+    kit_vanilla.mc_label_styled_sdk("fwaystones.cfg_pos", info, px + 10.0f32, py + 106.0f32, 1.0f32, 0x4A4A4AFFu32, false)
+    marrow.Ui.pop_clip()
+
+    // Rename row (owner / OP only).
+    if ui_st.can_edit {
+        kit_vanilla.mc_label_styled_sdk("fwaystones.cfg_name_lbl", "Waystone Name:", px + 10.0f32, py + 132.0f32, 1.0f32, 0x303030FFu32, false)
+
+        // Clear name [X]
+        let clr_r: marrow.Rect = marrow.rect(px + 10.0f32, py + 145.0f32, 15.0f32, 15.0f32)
+        let clr_i: marrow.Interaction = icon_button("fwaystones.btn_clear_name", "Clear", clr_r, false, true, false)
+        draw_x_icon(clr_r.x + 5.0f32, clr_r.y + 5.0f32, 0x9E1C1CFFu32)
+        if clr_i.clicked {
+            ui_st.rename_text = ""
+        }
+        if clr_i.hovered {
+            tip = "Clear waystone name"
+        }
+
+        // Rename text field (full 15px height so descenders like 'j'/'g' never clip).
+        let nf_r: marrow.Rect = marrow.rect(px + 28.0f32, py + 145.0f32, 114.0f32, 15.0f32)
+        let nr: marrow.InputResult = marrow.Ui.text_edit(
+            GUI_ID_RENAME,
+            ui_st.rename_text,
+            "Name...",
+            MAX_WAYSTONE_NAME_BYTES.to_u32(),
+            nf_r,
+            0u8,
+        )
+        ui_st.text_focused = nr.focused
+        if nr.right_clicked {
+            ui_st.rename_text = ""
+        } else if nr.changed {
+            ui_st.rename_text = truncate_to_chars(nr.value, MAX_WAYSTONE_NAME_CHARS)
+        }
+
+        let dirty: bool = ui_st.rename_text != ws.name
+        if nr.submitted && dirty {
+            if sanitize_waystone_name(ui_st.rename_text) is .Some(clean) {
+                action = .Rename { id: ws.id, name: move clean }
+            }
+        }
+
+        // Save name [OK]
+        let save_r: marrow.Rect = marrow.rect(px + 145.0f32, py + 145.0f32, 22.0f32, 15.0f32)
+        let save_i: marrow.Interaction = icon_button("fwaystones.btn_save_name", "Save", save_r, false, dirty, dirty)
+        let scol: u32 = if dirty { 0x145A1EFFu32 } else { 0x555555FFu32 }
+        kit_vanilla.mc_label_styled_sdk("fwaystones.lbl_save", "OK", save_r.x + 5.0f32, save_r.y + 4.0f32, 1.0f32, scol, false)
+        if save_i.clicked && dirty {
+            if sanitize_waystone_name(ui_st.rename_text) is .Some(clean) {
+                action = .Rename { id: ws.id, name: move clean }
+            }
+        }
+        if save_i.hovered {
+            tip = "Save waystone name"
+        }
+
+        // Randomize name [R]
+        let rnd_r: marrow.Rect = marrow.rect(px + 170.0f32, py + 145.0f32, 16.0f32, 15.0f32)
+        let rnd_i: marrow.Interaction = icon_button("fwaystones.btn_rand_name", "Randomize", rnd_r, false, true, false)
+        kit_vanilla.mc_label_styled_sdk("fwaystones.lbl_rand", "?", rnd_r.x + 5.0f32, rnd_r.y + 4.0f32, 1.0f32, 0x1E1A16FFu32, false)
+        if rnd_i.clicked {
+            ui_st.rename_text = generate_waystone_name(mut rng)
+        }
+        if rnd_i.hovered {
+            tip = "Generate random waystone name"
+        }
+    } else {
+        ui_st.text_focused = false
+        kit_vanilla.mc_label_styled_sdk("fwaystones.cfg_ro", "Only the owner or an OP can edit.", px + 10.0f32, py + 146.0f32, 1.0f32, 0x555555FFu32, false)
+    }
+
+    if ui_st.status_ticks > 0u16 && !ui_st.status_text.is_empty() {
+        kit_vanilla.mc_label_styled_sdk("fwaystones.cfg_status", ui_st.status_text, px + 10.0f32, py + 167.0f32, 1.0f32, 0x9E1C1CFFu32, false)
+    }
+
+    (action, tip, tip_sub)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_ws_idx(waystones: [WaystoneRecord], id: WaystoneId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < waystones.len() {
+        if waystone_id_eq(waystones[i].id, id) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}

@@ -1,0 +1,943 @@
+namespace fwaystones
+
+// Comprehensive `marrow.SimHost` integration, anti-exploit, GUI, render,
+// persistence, and randomized conservation tests for `fwaystones`.
+
+priv const ST_STONE: u32 = 1u32
+priv const ST_LAVA: u32 = 2u32
+priv const ST_WS_BASE: u32 = 100u32
+
+priv fn setup_sim_world(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _: bool = marrow.sim_set_dimension_name(sim, 0i32, "minecraft:overworld")
+    let _: bool = marrow.sim_set_dimension_name(sim, -1i32, "minecraft:the_nether")
+    let _: bool = marrow.sim_set_dimension_name(sim, 1i32, "minecraft:the_end")
+
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let no_box: [f32; 0] = []
+    marrow.sim_register_block_state(sim, ST_STONE, "minecraft:stone", true, marrow.BLOCK_KNOWN, 1.5f32, full_box)
+    marrow.sim_register_block_state(sim, ST_LAVA, "minecraft:lava", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_LAVA, 100.0f32, no_box)
+
+    // Register all 6-property states for `fwaystones:waystone` (Stone) and `nether_brick_waystone` (NetherBrick).
+    let next_id: u32 = ST_WS_BASE
+    let vars: [WaystoneVariant; 2] = [.Stone, .NetherBrick]
+    let facings: [Facing; 4] = [.North, .South, .West, .East]
+    let vi: u64 = 0u64
+    while vi < 2u64 {
+        let fi: u64 = 0u64
+        while fi < 4u64 {
+            let bits: u32 = 0u32
+            while bits < 16u32 {
+                let upper: bool = (bits & 1u32) != 0u32
+                let active: bool = (bits & 2u32) != 0u32
+                let mossy: bool = (bits & 4u32) != 0u32
+                let gen: bool = (bits & 8u32) != 0u32
+                let nm: str = format_waystone_state_name(vars[vi], facings[fi], upper, active, mossy, gen, false)
+                let is_def: bool = fi == 0u64 && bits == 0u32
+                marrow.sim_register_block_state(sim, next_id, nm, is_def, marrow.BLOCK_KNOWN | marrow.BLOCK_NEEDS_TOOL, 4.0f32, full_box)
+                next_id += 1u32
+                bits += 1u32
+            }
+            fi += 1u64
+        }
+        vi += 1u64
+    }
+}
+
+priv fn build_floor(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, dim: i32, cx: i32, y: i32, cz: i32) needs { marrow.WorldWrite } {
+    marrow.sim_set_chunk_loaded(sim, dim, cx >> 4i32, cz >> 4i32, true)
+    let dx: i32 = -2i32
+    while dx <= 2i32 {
+        let dz: i32 = -2i32
+        while dz <= 2i32 {
+            marrow.WorldWrite.set_block(dim, cx + dx, y - 1i32, cz + dz, ST_STONE)
+            marrow.WorldWrite.set_block(dim, cx + dx, y, cz + dz, 0u32)
+            marrow.WorldWrite.set_block(dim, cx + dx, y + 1i32, cz + dz, 0u32)
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+}
+
+priv fn add_survival_player(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    name: str,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    game_mode: u8,
+) -> Uuid128 needs { marrow.WorldRead } {
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, dim, marrow.Vec3d { x, y, z })
+    marrow.sim_set_player_name(sim, pid, name)
+    let vit: marrow.PlayerVitals = marrow.PlayerVitals {
+        health: 20.0f32
+        max_health: 20.0f32
+        food: 20u32
+        saturation: 5.0f32
+        game_mode
+        ..marrow.player_vitals_empty()
+    }
+    marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(pid) else {
+        return uuid_nil()
+    }
+    Uuid128 { hi, lo }
+}
+
+priv fn place_ws(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    v: WaystoneVariant,
+    facing: Facing,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    meta_id: u32,
+) -> WaystoneId needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let nm: str = format_waystone_state_name(v, facing, false, false, false, false, false)
+    let sid: u32 = marrow.WorldRead.block_state_id(nm) ?? ST_WS_BASE
+    marrow.WorldWrite.set_block(dim, x, y, z, sid)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, marrow.EventContext {
+        player_id: pid
+        dim
+        x
+        y
+        z
+        block_state_id: sid
+        block_hash: variant_hash(v)
+        meta_id
+        ..marrow.event_context_empty()
+    })
+    on_block_place()
+    create_waystone_id(fallback_dimension_name(dim), x, y, z)
+}
+
+priv fn interact_ws(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    item_h: u64,
+    flags: u32,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, marrow.EventContext {
+        player_id: pid
+        dim
+        x
+        y
+        z
+        hand: 0u8
+        face: 2u8
+        flags
+        item_hash: item_h
+        block_state_id: marrow.WorldRead.get_block(dim, x, y, z)
+        ..marrow.event_context_empty()
+    })
+    on_block_interact()
+}
+
+priv fn push_c2s(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, sender: u32, pkt: C2sPacket) {
+    let raw: Vec<u8> = encode_c2s(pkt)
+    marrow.sim_push_packet(sim, marrow.channel_hash(NET_CHANNEL_C2S), sender, raw.view_of())
+}
+
+priv fn dropped_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.dropped_items.len()
+    })
+}
+
+priv fn dropped_total_matching(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, full_hash: u64) -> i64 {
+    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, full_hash)
+    std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut st: marrow.SimState| -> i64 {
+        let sum: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            let kb: u64 = st.dropped_items[i].stack.key.bits
+            if kb == full_hash || content.canonical_matches_resource_key(ck, kb) {
+                sum += st.dropped_items[i].stack.amount
+            }
+            i += 1u64
+        }
+        sum
+    })
+}
+
+priv fn last_dropped_meta(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+        if st.dropped_items.is_empty() {
+            return 0u32
+        }
+        let k: resource.ResourceKey = st.dropped_items[st.dropped_items.len() - 1u64].stack.key
+        if resource.key_kind_raw(k) == 0u8 { resource.key_meta_hash(k) } else { 0u32 }
+    })
+}
+
+priv fn clear_drops(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.dropped_items.clear()
+    })
+}
+
+priv fn count_inv(pid: u32, full_hash: u64) -> i64 needs { marrow.WorldRead } {
+    let sum: i64 = 0i64
+    let s: u16 = 0u16
+    while s < PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
+        if stack_matches_item(sh, full_hash) {
+            sum += sh.amount
+        }
+        s += 1u16
+    }
+    sum
+}
+
+test "sim_2block_place_break_both_halves_sneak_preserve_and_permissions" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        build_floor(sim, 0i32, 4i32, 64i32, 4i32)
+        let u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 4.5f64, 64.0f64, 2.5f64, marrow.GAME_MODE_SURVIVAL)
+        let _u2: Uuid128 = add_survival_player(sim, 2u32, "Bob", 0i32, 4.5f64, 64.0f64, 2.5f64, marrow.GAME_MODE_SURVIVAL)
+
+        // Place lower half -> upper half auto-placed with half=upper!
+        let _id1: WaystoneId = place_ws(sim, 1u32, .Stone, .East, 0i32, 4i32, 64i32, 4i32, 0u32)
+        let up_want: str = format_waystone_state_name(.Stone, .East, true, false, false, false, false)
+        assert marrow.WorldRead.get_block(0i32, 4i32, 65i32, 4i32) == (marrow.WorldRead.block_state_id(up_want) ?? 0u32)
+
+        // Break UPPER half with valid tool -> clears lower half, drops EXACTLY 1, suppresses vanilla drops.
+        marrow.sim_set_vanilla_drops_suppressed(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 4i32, y: 65i32, z: 4i32,
+            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert marrow.sim_vanilla_drops_suppressed(sim)
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == 0u32
+        assert dropped_total_matching(sim, variant_hash(.Stone)) == 1i64
+        // Simulated nested committed break of lower half MUST NOT double-drop.
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 0u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
+            flags: EV_FLAG_COMMITTED,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert dropped_total_matching(sim, variant_hash(.Stone)) == 1i64
+        assert live_snapshot().waystone_count == 0u64
+
+        // Wrong tool (no CAN_HARVEST flag) -> 0 drops.
+        clear_drops(sim)
+        let _id2: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 4i32, 64i32, 4i32, 0u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32, flags: 0u32,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert dropped_count(sim) == 0u64
+
+        // Creative break -> 0 drops.
+        let _id3: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 4i32, 64i32, 4i32, 0u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
+            flags: EV_FLAG_CREATIVE | EV_FLAG_CAN_HARVEST_PENDING,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert dropped_count(sim) == 0u64
+
+        // Claim, rename, toggle global, test OWNER break permission + unbreakable_generated, then sneak-break & restore!
+        let id4: WaystoneId = place_ws(sim, 1u32, .Stone, .South, 0i32, 4i32, 64i32, 4i32, 0u32)
+        interact_ws(sim, 1u32, 0i32, 4i32, 65i32, 4i32, 0u64, 0u32) // right-click UPPER half discovers & claims!
+        assert marrow.sim_event_cancelled(sim)
+        push_c2s(sim, 1u32, .Rename { id: id4, name: "Sanctum" })
+        push_c2s(sim, 1u32, .ToggleGlobal { id: id4 })
+        on_net_c2s()
+
+        marrow.Save.cfg_set("fwaystones.permission_level_for_breaking_waystones", "OWNER")
+        on_config_reload()
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 2u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
+            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert marrow.sim_event_cancelled(sim)
+        assert live_snapshot().waystone_count == 1u64
+
+        // Unbreakable generated blocks even owner.
+        marrow.Save.cfg_set("fwaystones.worldgen.unbreakable_generated_waystones", "true")
+        on_config_reload()
+        live_set_generated_for_test(0i32, 4i32, 64i32, 4i32, true)
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
+            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert marrow.sim_event_cancelled(sim)
+        live_set_generated_for_test(0i32, 4i32, 64i32, 4i32, false)
+
+        // Owner sneak-breaks -> preserves MCP1 metadata!
+        clear_drops(sim)
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
+            flags: EV_FLAG_SNEAKING | EV_FLAG_CAN_HARVEST_PENDING,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert !marrow.sim_event_cancelled(sim)
+        assert dropped_total_matching(sim, variant_hash(.Stone)) == 1i64
+        let saved_mid: u32 = last_dropped_meta(sim)
+        assert saved_mid >= component.BLOOD_META_ID_MIN
+        assert marrow.sim_has_interned_component(sim, saved_mid)
+        // Breaking the backing block also closed the open screen.
+        assert live_snapshot().screen == .None
+
+        // Re-place with saved `meta_id` -> name, global, and owner restored!
+        let _id5: WaystoneId = place_ws(sim, 1u32, .Stone, .West, 0i32, 4i32, 64i32, 4i32, saved_mid)
+        let .Some(restored) = live_waystone_at(0i32, 4i32, 64i32, 4i32) else { assert false; return }
+        assert restored.name == "Sanctum"
+        assert restored.is_global
+        assert restored.owner == u1
+        assert restored.facing == .West
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_mossy_vine_shears_and_discover_with_item" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        let u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -1.5f64, marrow.GAME_MODE_SURVIVAL)
+        let _id: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+
+        let vine_h: u64 = content.id_hash_full(ITEM_VINE)
+        let shears_h: u64 = content.id_hash_full(ITEM_SHEARS)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(vine_h, 2i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, vine_h, 0u32)
+        assert count_inv(1u32, vine_h) == 1i64
+        let .Some(w1) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert w1.mossy
+
+        // Shears removes moss and drops 1 vine.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(shears_h, 1i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, shears_h, 0u32)
+        assert dropped_total_matching(sim, vine_h) == 1i64
+        let .Some(w2) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert !w2.mossy
+
+        // Re-apply moss in Creative (0 consumed) and break -> 1 waystone + 1 vine.
+        clear_drops(sim)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(vine_h, 1i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, vine_h, EV_FLAG_CREATIVE)
+        assert count_inv(1u32, vine_h) == 1i64
+
+        // Test `discover_with_item` = 2 emeralds.
+        marrow.Save.cfg_set("fwaystones.discover_with_item", "minecraft:emerald")
+        marrow.Save.cfg_set("fwaystones.take_amount_from_discover_item", "2")
+        on_config_reload()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        let .Some(pd0) = live_player_data(u1) else { assert false; return }
+        assert pd0.discovered.is_empty()
+
+        let em_h: u64 = content.id_hash_full("minecraft:emerald")
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, make_slot_stack(em_h, 5i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        assert count_inv(1u32, em_h) == 3i64
+        let .Some(pd1) = live_player_data(u1) else { assert false; return }
+        assert pd1.discovered.len() == 1u64
+
+        // Break mossy waystone -> 1 waystone + 1 vine.
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert dropped_total_matching(sim, variant_hash(.Stone)) == 1i64
+        assert dropped_total_matching(sim, vine_h) == 1i64
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_teleport_costs_cross_dim_safe_landing_cooldown_and_payments" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        build_floor(sim, 0i32, 100i32, 64i32, 0i32)
+        build_floor(sim, -1i32, 20i32, 70i32, 20i32)
+
+        let _u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        let _u2: Uuid128 = add_survival_player(sim, 2u32, "Bob", 0i32, 100.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+
+        let id_a: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        let id_b: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 100i32, 64i32, 0i32, 0u32)
+        let id_n: WaystoneId = place_ws(sim, 1u32, .NetherBrick, .South, -1i32, 20i32, 70i32, 20i32, 0u32)
+
+        // Alice discovers A, B, and Nether N (Bob claims B first so Bob owns B).
+        interact_ws(sim, 2u32, 0i32, 100i32, 64i32, 0i32, 0u64, 0u32)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        interact_ws(sim, 1u32, 0i32, 100i32, 64i32, 0i32, 0u64, 0u32)
+        interact_ws(sim, 1u32, -1i32, 20i32, 70i32, 20i32, 0u64, 0u32)
+
+        // 1. Default CostType.LEVEL = 1: denied at level 0, succeeds at level 3 -> level 2.
+        push_c2s(sim, 1u32, .Teleport { target: id_b, source: .Waystone, source_id: id_a })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.InsufficientLevel)
+        assert marrow.WorldRead.player_pos(1u32).x < 5.0f64
+
+        let _: i32 = marrow.WorldWrite.player_add_xp(1u32, xp_at_level(3i32).to_i32())
+        assert marrow.WorldRead.player_xp(1u32).0 == 3i32
+        push_c2s(sim, 1u32, .Teleport { target: id_b, source: .Waystone, source_id: id_a })
+        on_net_c2s()
+        assert live_snapshot().last_deny is .None
+        assert marrow.WorldRead.player_xp(1u32).0 == 2i32
+        let p_after: marrow.Vec3d = marrow.WorldRead.player_pos(1u32)
+        assert std.f64.abs(p_after.x - 100.5f64) < 0.01f64
+        assert std.f64.abs(p_after.z - (-0.5f64)) < 0.01f64
+
+        // 2. Safe landing: put lava in front of A (0, 64, -1) -> teleports to alternate safe side!
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, ST_LAVA)
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "EXPERIENCE")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.base_cost", "5")
+        on_config_reload()
+        let xp_b: i32 = marrow.WorldRead.player_xp(1u32).2
+        push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_b })
+        on_net_c2s()
+        assert live_snapshot().last_deny is .None
+        assert marrow.WorldRead.player_xp(1u32).2 == xp_b - 5i32
+        let p_safe: marrow.Vec3d = marrow.WorldRead.player_pos(1u32)
+        assert !(std.f64.abs(p_safe.x - 0.5f64) < 0.1f64 && std.f64.abs(p_safe.z - (-0.5f64)) < 0.1f64)
+
+        // 3. Completely entombed destination -> `.UnsafeLanding` and ZERO XP deducted!
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            let dz: i32 = -1i32
+            while dz <= 1i32 {
+                if dx != 0i32 || dz != 0i32 {
+                    marrow.WorldWrite.set_block(0i32, 100i32 + dx, 63i32, dz, ST_LAVA)
+                    marrow.WorldWrite.set_block(0i32, 100i32 + dx, 64i32, dz, ST_LAVA)
+                    marrow.WorldWrite.set_block(0i32, 100i32 + dx, 65i32, dz, ST_LAVA)
+                    marrow.WorldWrite.set_block(0i32, 100i32 + dx, 66i32, dz, ST_STONE)
+                }
+                dz += 1i32
+            }
+            dx += 1i32
+        }
+        let xp_pre_entomb: i32 = marrow.WorldRead.player_xp(1u32).2
+        push_c2s(sim, 1u32, .Teleport { target: id_b, source: .Waystone, source_id: id_a })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.UnsafeLanding)
+        assert marrow.WorldRead.player_xp(1u32).2 == xp_pre_entomb
+
+        // 4. CostType.HUNGER fails closed (FW-GAP-04).
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "HUNGER")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.base_cost", "2")
+        on_config_reload()
+        push_c2s(sim, 1u32, .Teleport { target: id_n, source: .Waystone, source_id: id_a })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.CostDeductionUnavailable)
+        assert marrow.WorldRead.player_dim(1u32) == 0i32
+
+        // 5. Cross-dimension teleport with CostType.ITEM + multiplier 2 (base 2 * 2 = 4 pearls) + cooldown 5 ticks!
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "ITEM")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_item", "minecraft:ender_pearl")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.base_cost", "2")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_multiplier_between_dimensions", "2.0")
+        marrow.Save.cfg_set("fwaystones.teleportation_cooldown.cooldown_ticks_from_waystone", "5")
+        marrow.Save.cfg_set("fwaystones.can_owners_redeem_payments", "true")
+        on_config_reload()
+
+        let pearl_h: u64 = content.id_hash_full("minecraft:ender_pearl")
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(pearl_h, 3i64, 0u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, make_slot_stack(pearl_h, 3i64, 0u32))
+        push_c2s(sim, 1u32, .Teleport { target: id_n, source: .Waystone, source_id: id_a })
+        on_net_c2s()
+        assert live_snapshot().last_deny is .None
+        assert marrow.WorldRead.player_dim(1u32) == -1i32
+        assert count_inv(1u32, pearl_h) == 2i64
+        let .Some(wn) = live_waystone_at(-1i32, 20i32, 70i32, 20i32) else { assert false; return }
+        assert wn.payments.len() == 1u64 && wn.payments[0u64].count == 4u32
+
+        // Cooldown blocks immediate return!
+        push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_n })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.Cooldown)
+        let t: u64 = 0u64
+        while t < 5u64 {
+            on_server_tick()
+            t += 1u64
+        }
+
+        // Non-owner Bob cannot redeem Alice's stored pearls at N; Alice can!
+        clear_drops(sim)
+        interact_ws(sim, 2u32, -1i32, 20i32, 70i32, 20i32, 0u64, EV_FLAG_SNEAKING)
+        assert dropped_total_matching(sim, pearl_h) == 0i64
+        interact_ws(sim, 1u32, -1i32, 20i32, 70i32, 20i32, 0u64, EV_FLAG_SNEAKING)
+        assert dropped_total_matching(sim, pearl_h) == 4i64
+
+        // 6. Dimension blacklist + on-hurt cooldown.
+        marrow.Save.cfg_set("fwaystones.disable_teleportation_from_dimensions", "minecraft:the_nether")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "NONE")
+        marrow.Save.cfg_set("fwaystones.teleportation_cooldown.cooldown_ticks_when_hurt", "40")
+        on_config_reload()
+        push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_n })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.BlacklistedSource)
+
+        marrow.sim_set_combat_info(sim, marrow.CombatEventInfo {
+            attacker_id: 0u64
+            target_id: live_player_entity_id(1u32).bits
+            weapon_hash: 0u64
+            damage_in: 3.0f32
+            flags: 0u32
+        })
+        on_combat_damage()
+        push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_n })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.Cooldown)
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_anti_exploit_spoofed_c2s_and_rate_limit" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "NONE")
+        on_config_reload()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        build_floor(sim, 0i32, 50i32, 64i32, 0i32)
+
+        let u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        let _u2: Uuid128 = add_survival_player(sim, 2u32, "Mallory", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+
+        let id_a: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        let id_b: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 50i32, 64i32, 0i32, 0u32)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        interact_ws(sim, 1u32, 0i32, 50i32, 64i32, 0i32, 0u64, 0u32)
+        let .Some(orig_a) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        let orig_name: str = orig_a.name.clone()
+
+        // Mallory tries to rename, revoke owner, and toggle global on Alice's waystone -> ALL denied!
+        push_c2s(sim, 2u32, .Rename { id: id_a, name: "Hacked" })
+        push_c2s(sim, 2u32, .RemoveOwner { id: id_a })
+        push_c2s(sim, 2u32, .ToggleGlobal { id: id_a })
+        // Mallory tries to teleport to undiscovered B -> denied!
+        push_c2s(sim, 2u32, .Teleport { target: id_b, source: .Waystone, source_id: id_a })
+        // Mallory sends spoofed VoidTotem & PocketWormhole without holding item & garbage bytes.
+        push_c2s(sim, 2u32, .Teleport { target: id_b, source: .VoidTotem, source_id: waystone_id_zero() })
+        push_c2s(sim, 2u32, .Teleport { target: id_b, source: .PocketWormhole, source_id: waystone_id_zero() })
+        let junk: [u8; 5] = [0xFFu8, 0x00u8, 0x99u8, 0x12u8, 0x34u8]
+        marrow.sim_push_packet(sim, marrow.channel_hash(NET_CHANNEL_C2S), 2u32, junk)
+        on_net_c2s()
+
+        let .Some(after_a) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert after_a.name == orig_name
+        assert after_a.owner == u1
+        assert !after_a.is_global
+        assert marrow.WorldRead.player_pos(2u32).x < 5.0f64
+
+        // Out-of-reach Alice (move to x=25) cannot teleport from source A or rename A!
+        assert marrow.WorldWrite.player_teleport(1u32, 0i32, marrow.Vec3d { x: 25.0f64, y: 64.0f64, z: 0.0f64 }, 0.0f32, 0.0f32)
+        push_c2s(sim, 1u32, .Teleport { target: id_b, source: .Waystone, source_id: id_a })
+        push_c2s(sim, 1u32, .Rename { id: id_a, name: "RemoteEdit" })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.InvalidSource)
+        let .Some(still_a) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert still_a.name == orig_name
+
+        // Dead Alice cannot teleport even next to A!
+        assert marrow.WorldWrite.player_teleport(1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: -0.5f64 }, 0.0f32, 0.0f32)
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(marrow.PlayerVitals {
+            health: 0.0f32, max_health: 20.0f32, flags: marrow.PLAYER_FLAG_DEAD,
+            ..marrow.player_vitals_empty()
+        }))
+        push_c2s(sim, 1u32, .Teleport { target: id_b, source: .Waystone, source_id: id_a })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.PlayerDead)
+
+        // Revive Alice, make A global, verify global cannot be forgotten.
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(marrow.PlayerVitals {
+            health: 20.0f32, max_health: 20.0f32, game_mode: marrow.GAME_MODE_SURVIVAL,
+            ..marrow.player_vitals_empty()
+        }))
+        push_c2s(sim, 1u32, .ToggleGlobal { id: id_a })
+        push_c2s(sim, 1u32, .Forget { id: id_a })
+        on_net_c2s()
+        let .Some(pd) = live_player_data(u1) else { assert false; return }
+        assert player_has_discovered(pd, id_a)
+
+        // Rate limit: flood 20 RequestSync packets in the same tick, then a Rename -> Rename dropped!
+        let k: u64 = 0u64
+        while k < 20u64 {
+            push_c2s(sim, 1u32, .RequestSync)
+            k += 1u64
+        }
+        push_c2s(sim, 1u32, .Rename { id: id_a, name: "Flooded" })
+        on_net_c2s()
+        let .Some(flood_a) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert flood_a.name == orig_name
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_all_seven_items_and_void_totem" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "NONE")
+        on_config_reload()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        build_floor(sim, 0i32, 40i32, 64i32, 0i32)
+
+        let _u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        let u2: Uuid128 = add_survival_player(sim, 2u32, "Bob", 0i32, 20.0f64, 64.0f64, 0.0f64, marrow.GAME_MODE_SURVIVAL)
+
+        let id_a: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        let id_b: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 40i32, 64i32, 0i32, 0u32)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        interact_ws(sim, 1u32, 0i32, 40i32, 64i32, 0i32, 0u64, 0u32)
+
+        // 1. WaystoneScroll: Alice records 2 waystones, hands scroll to Bob, Bob learns both & consumes 1.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(item_hash(.WaystoneScroll), 1i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, item_hash(.WaystoneScroll), 0u32)
+        let scroll_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert stack_meta_id(scroll_sh) >= component.BLOOD_META_ID_MIN
+        assert marrow.WorldWrite.set_player_slot(2u32, 0u16, scroll_sh)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 2u32, face: 255u8, item_hash: item_hash(.WaystoneScroll),
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(2u32, 0u16))
+        let .Some(bpd) = live_player_data(u2) else { assert false; return }
+        assert bpd.discovered.len() == 2u64
+
+        // Using a scroll with nothing new clears its component without consuming it.
+        assert marrow.WorldWrite.set_player_slot(2u32, 0u16, scroll_sh)
+        on_item_action()
+        let cleared_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(2u32, 0u16)
+        assert cleared_sh.amount == 1i64 && stack_meta_id(cleared_sh) == 0u32
+
+        // 2. PocketWormhole: reusable remote teleport.
+        assert marrow.WorldWrite.set_player_slot(2u32, 0u16, make_slot_stack(item_hash(.PocketWormhole), 1i64, 0u32))
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 2u32, face: 255u8, item_hash: item_hash(.PocketWormhole),
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert live_snapshot().screen == .PocketWormhole
+        push_c2s(sim, 2u32, .Teleport { target: id_b, source: .PocketWormhole, source_id: waystone_id_zero() })
+        on_net_c2s()
+        assert std.f64.abs(marrow.WorldRead.player_pos(2u32).x - 40.5f64) < 0.1f64
+        assert count_inv(2u32, item_hash(.PocketWormhole)) == 1i64
+
+        // 3. AbyssWatcher: consumes 1 of 4 in Survival!
+        assert marrow.WorldWrite.set_player_slot(2u32, 0u16, make_slot_stack(item_hash(.AbyssWatcher), 4i64, 0u32))
+        push_c2s(sim, 2u32, .Teleport { target: id_a, source: .AbyssWatcher, source_id: waystone_id_zero() })
+        on_net_c2s()
+        assert std.f64.abs(marrow.WorldRead.player_pos(2u32).x - 0.5f64) < 0.1f64
+        assert count_inv(2u32, item_hash(.AbyssWatcher)) == 3i64
+
+        // 4. LocalVoid: bind to B, sneak-use unbinds, re-bind to B, use teleports & consumes 1.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(item_hash(.LocalVoid), 1i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 40i32, 64i32, 0i32, item_hash(.LocalVoid), 0u32)
+        assert stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)) != 0u32
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, face: 255u8, flags: EV_FLAG_SNEAKING, item_hash: item_hash(.LocalVoid),
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)) == 0u32
+        interact_ws(sim, 1u32, 0i32, 40i32, 64i32, 0i32, item_hash(.LocalVoid), 0u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, face: 255u8, item_hash: item_hash(.LocalVoid),
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert std.f64.abs(marrow.WorldRead.player_pos(1u32).x - 40.5f64) < 0.1f64
+        assert count_inv(1u32, item_hash(.LocalVoid)) == 0i64
+
+        // 5. VoidTotem: bind to A, trigger with `bypasses_invuln = true` -> teleports to A, consumes 1, returns true!
+        assert marrow.WorldWrite.set_player_slot(1u32, PLAYER_OFFHAND_SLOT, make_slot_stack(item_hash(.VoidTotem), 1i64, 0u32))
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32, hand: 1u8,
+            item_hash: item_hash(.VoidTotem),
+            ..marrow.event_context_empty()
+        })
+        on_block_interact()
+        assert stack_meta_id(marrow.WorldRead.player_slot_get(1u32, PLAYER_OFFHAND_SLOT)) != 0u32
+        assert live_try_void_totem(1u32, true)
+        assert count_inv(1u32, item_hash(.VoidTotem)) == 0i64
+        assert std.f64.abs(marrow.WorldRead.player_pos(1u32).x - 0.5f64) < 0.1f64
+
+        // 6. ScrollOfInfiniteKnowledge on fresh player Carol + WaystoneDebugger on block & player.
+        let u3: Uuid128 = add_survival_player(sim, 3u32, "Carol", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        assert marrow.WorldWrite.set_player_slot(3u32, 0u16, make_slot_stack(item_hash(.ScrollOfInfiniteKnowledge), 1i64, 0u32))
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 3u32, face: 255u8, item_hash: item_hash(.ScrollOfInfiniteKnowledge),
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        let .Some(cpd) = live_player_data(u3) else { assert false; return }
+        assert cpd.discovered.len() == 2u64
+        assert count_inv(3u32, item_hash(.ScrollOfInfiniteKnowledge)) == 1i64
+
+        // Debugger on player Bob via EV_FLAG_ENTITY_INTERACT.
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 3u32,
+            flags: marrow.EV_FLAG_ENTITY_INTERACT,
+            block_hash: live_player_entity_id(2u32).bits,
+            item_hash: item_hash(.WaystoneDebugger),
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert live_snapshot().last_notice.contains("Bob")
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_commands_gui_escape_save_reload_and_no_ghost_screen" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        build_floor(sim, -1i32, 0i32, 64i32, 0i32)
+        let u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        let u2: Uuid128 = add_survival_player(sim, 2u32, "Bob", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+
+        let id_ow: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        let _id_ne: WaystoneId = place_ws(sim, 1u32, .NetherBrick, .North, -1i32, 0i32, 64i32, 0i32, 0u32)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        interact_ws(sim, 2u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+
+        // Bind a LocalVoid so meta table is non-empty for save/reload check.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(item_hash(.LocalVoid), 1i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, item_hash(.LocalVoid), 0u32)
+        let lv_mid: u32 = stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert lv_mid >= component.BLOOD_META_ID_MIN
+
+        // Switch to empty hand (move bound LocalVoid to slot 1) so right-click opens the GUI instead of re-binding.
+        let bound_lv: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, bound_lv)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+
+        // Open GUI, draw list page, click config button, draw config page, test two-step Escape!
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        marrow.sim_set_gui_screen(sim, true, SCREEN_ID_WAYSTONE.to_u32())
+        on_hud_2d()
+        assert live_snapshot().screen == .Waystone && live_snapshot().page == .Waystones
+        marrow.sim_click(sim, "fwaystones.btn_config")
+        on_hud_2d()
+        assert live_snapshot().page == .Config
+        on_hud_2d()
+
+        // First Escape blurs focused text box without closing; `E` while focused does not close.
+        live_set_text_focused_for_test(true)
+        marrow.sim_set_key(sim, marrow.KEY_E, true)
+        on_input()
+        marrow.sim_set_key(sim, marrow.KEY_E, false)
+        on_input()
+        assert live_snapshot().screen == .Waystone
+
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        on_input()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        on_input()
+        assert live_snapshot().screen == .Waystone && !live_snapshot().text_focused
+
+        // Second Escape closes the screen!
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        on_input()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        on_input()
+        assert live_snapshot().screen == .None
+
+        // Re-open screen, save, clear interned components, reload -> state restored, meta re-interned, NO ghost screen!
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        assert live_snapshot().screen == .Waystone
+        on_world_save()
+        marrow.sim_clear_interned_components(sim)
+        assert !marrow.sim_has_interned_component(sim, lv_mid)
+        on_world_load()
+        assert live_snapshot().screen == .None
+        assert live_snapshot().waystone_count == 2u64
+        assert marrow.sim_has_interned_component(sim, lv_mid)
+
+        // S2C VoidRevive + OpenScreen + CloseScreen handling.
+        if encode_s2c(.VoidRevive) is .Some(vr) {
+            marrow.sim_push_packet(sim, marrow.channel_hash(NET_CHANNEL_S2C), 0u32, vr.view_of())
+        }
+        on_net_s2c()
+        assert live_snapshot().void_revive_count == 1u32
+
+        // Commands: perm_level enforcement!
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 0u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "time set day")
+        on_command_exec()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // Non-op cannot run `forget_all Bob` or `delete` or `reload`.
+        marrow.sim_set_command_text(sim, "fwaystones forget_all Bob")
+        on_command_exec()
+        assert marrow.sim_event_cancelled(sim)
+        let .Some(b1) = live_player_data(u2) else { assert false; return }
+        assert player_has_discovered(b1, id_ow)
+
+        marrow.sim_set_command_text(sim, "fwaystones delete")
+        on_command_exec()
+        assert live_snapshot().waystone_count == 2u64
+
+        // Moderator (perm 1) CAN run `forget_all Bob` and `delete` (only removes Overworld, keeps Nether!).
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 1u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "fwaystones forget_all Bob")
+        on_command_exec()
+        let .Some(b2) = live_player_data(u2) else { assert false; return }
+        assert b2.discovered.is_empty()
+
+        // Self `forget_all` works at perm 0.
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 0u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "fwaystones forget_all")
+        on_command_exec()
+        let .Some(a2) = live_player_data(u1) else { assert false; return }
+        assert a2.discovered.is_empty()
+
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 1u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "fwaystones delete")
+        on_command_exec()
+        assert live_snapshot().waystone_count == 1u64
+        assert live_waystone_at(-1i32, 0i32, 64i32, 0i32).is_some()
+
+        // Corrupt save blob fails closed and clears open screen!
+        let corrupt: [u8; 32] = [0xAAu8; 32]
+        assert marrow.Save.save_blob(SAVE_KEY_WORLD, corrupt)
+        on_world_load()
+        assert live_snapshot().waystone_count == 0u64
+        assert live_snapshot().screen == .None
+
+        // Player join/leave, client tick, render, and shutdown leave 0 live custom GPU textures.
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, ..marrow.event_context_empty() })
+        on_player_join()
+        on_player_leave()
+        on_client_tick()
+        on_world_render_instanced()
+        on_shutdown()
+        assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_randomized_item_cost_conservation" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "ITEM")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_item", "minecraft:ender_pearl")
+        marrow.Save.cfg_set("fwaystones.teleportation_cost.base_cost", "3")
+        marrow.Save.cfg_set("fwaystones.can_owners_redeem_payments", "true")
+        on_config_reload()
+
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        build_floor(sim, 0i32, 32i32, 64i32, 0i32)
+        let _u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        let id_a: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        let id_b: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 32i32, 64i32, 0i32, 0u32)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        interact_ws(sim, 1u32, 0i32, 32i32, 64i32, 0i32, 0u64, 0u32)
+
+        let pearl_h: u64 = content.id_hash_full("minecraft:ender_pearl")
+        let rng: u64 = 0xCAFE_BABE_1234_5678u64
+        let initial: i64 = 0i64
+        let s: u16 = 0u16
+        while s < 8u16 {
+            let amt: i64 = (rng_bound(mut rng, 10u64) + 1u64).to_i64()
+            assert marrow.WorldWrite.set_player_slot(1u32, s, make_slot_stack(pearl_h, amt, 0u32))
+            initial += amt
+            s += 1u16
+        }
+
+        let step: u64 = 0u64
+        while step < 60u64 {
+            // Advance tick every 8 steps so rate limiter resets cleanly.
+            if (step % 8u64) == 0u64 {
+                let af: u64 = 0u64
+                while af < 25u64 {
+                    marrow.sim_advance_frame(sim)
+                    af += 1u64
+                }
+            }
+            let op: u64 = rng_bound(mut rng, 4u64)
+            let at_a: bool = marrow.WorldRead.player_pos(1u32).x < 16.0f64
+            if op == 0u64 || op == 1u64 {
+                let src: WaystoneId = if at_a { id_a } else { id_b }
+                let dst: WaystoneId = if at_a { id_b } else { id_a }
+                push_c2s(sim, 1u32, .Teleport { target: dst, source: .Waystone, source_id: src })
+                on_net_c2s()
+            } else if op == 2u64 {
+                // Deliberately invalid/wrong-source attempt (must not change total).
+                let wrong_src: WaystoneId = if at_a { id_b } else { id_a }
+                let dst: WaystoneId = if at_a { id_a } else { id_b }
+                push_c2s(sim, 1u32, .Teleport { target: dst, source: .Waystone, source_id: wrong_src })
+                on_net_c2s()
+            } else {
+                // Redeem stored payments at current waystone.
+                let wx: i32 = if at_a { 0i32 } else { 32i32 }
+                interact_ws(sim, 1u32, 0i32, wx, 64i32, 0i32, 0u64, EV_FLAG_SNEAKING)
+            }
+            let in_inv: i64 = count_inv(1u32, pearl_h)
+            let in_a: i64 = match live_waystone_at(0i32, 0i32, 64i32, 0i32) {
+                .Some(w) => if w.payments.is_empty() { 0i64 } else { w.payments[0u64].count.to_i64() },
+                .None => 0i64,
+            }
+            let in_b: i64 = match live_waystone_at(0i32, 32i32, 64i32, 0i32) {
+                .Some(w) => if w.payments.is_empty() { 0i64 } else { w.payments[0u64].count.to_i64() },
+                .None => 0i64,
+            }
+            let in_drops: i64 = dropped_total_matching(sim, pearl_h)
+            assert in_inv + in_a + in_b + in_drops == initial
+            step += 1u64
+        }
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

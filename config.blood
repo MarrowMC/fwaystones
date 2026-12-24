@@ -1,0 +1,558 @@
+namespace fwaystones
+
+// Complete configuration model matching upstream `FWConfigModel` (v3.3.6),
+// backed by `marrow.Save.cfg_get` / `cfg_set` with strict validation and
+// clamping so malformed or non-finite values fail safely to defaults.
+
+/// Permission level enum matching upstream `FWConfigModel.PermissionLevel`.
+@derive(Copy, Eq)
+pub enum PermissionLevel {
+    /// Only the waystone's owner (or OP where upstream permits).
+    Owner
+    /// Only operators (`perm_level >= 2`, `COMMANDS_GAMEMASTER`).
+    Op
+    /// Any player.
+    Anyone
+    /// Nobody.
+    None
+}
+
+/// Teleportation cost mode matching upstream `FWConfigModel.CostType`.
+@derive(Copy, Eq)
+pub enum CostType {
+    /// Half-hearts of magic damage (must leave player strictly above 0 HP).
+    Health
+    /// Hunger exhaustion (`4 * amount`, requires `food + saturation > 10`).
+    Hunger
+    /// Whole experience levels (default).
+    Level
+    /// Raw experience points.
+    Experience
+    /// Configured item stack (`cost_item`), stored in destination waystone for redemption.
+    Item
+    /// Free teleportation.
+    None
+}
+
+/// Search matching mode matching upstream `SearchType`.
+@derive(Copy, Eq)
+pub enum SearchType {
+    /// Substring match anywhere in the lowercased name.
+    Contains
+    /// Ordered character subsequence match in the lowercased name.
+    ContainsSubsequence
+    /// Prefix match at the start of the lowercased name.
+    StartsWith
+}
+
+/// Source initiating a waystone teleport, matching upstream `TeleportSources`.
+@derive(Copy, Eq)
+pub enum TeleportSource {
+    /// Opened from a physical waystone block within 8 blocks.
+    Waystone
+    /// Opened from a held Abyss Watcher (consumed on Survival teleport).
+    AbyssWatcher
+    /// Triggered directly by using a bound Local Void item (server-only, never valid in C2S).
+    LocalVoid
+    /// Triggered by Void Totem lethal-damage intercept (server-only, never valid in C2S).
+    VoidTotem
+    /// Opened from a held Pocket Wormhole (reusable).
+    PocketWormhole
+}
+
+/// One `(template_pool_id, structure_piece_name)` worldgen injection entry.
+@derive(Eq)
+pub struct StructurePieceEntry {
+    /// Target `Registries.TEMPLATE_POOL` identifier (for example `"minecraft:village/plains/houses"`).
+    pub pool_id: str
+    /// Structure template stem under `data/fwaystones/structure/` (for example `"village_waystone"`).
+    pub piece: str
+}
+
+/// Nested `teleportation_cost` settings matching `FWConfigModel.CostSettings`.
+@derive(Eq)
+pub struct CostSettings {
+    /// Active cost mode (default `.Level`).
+    pub cost_type: CostType
+    /// Item ID used when `cost_type == .Item` (default `"minecraft:ender_pearl"`).
+    pub cost_item: str
+    /// Base teleport cost, clamped to `>= 0` (default `1`).
+    pub base_cost: i32
+    /// Additional cost per block of same-dimension distance beyond `1.4142`, finite `>= 0.0` (default `0.0`).
+    pub cost_per_block_distance: f32
+    /// Multiplier applied to `base_cost` across dimensions, finite `>= 0.0` (default `1.0`).
+    pub cost_multiplier_between_dimensions: f32
+}
+
+/// Nested `teleportation_cooldown` settings matching `FWConfigModel.CooldownSettings`.
+@derive(Copy, Eq)
+pub struct CooldownSettings {
+    /// Cooldown ticks applied when the player is hurt (default `0`).
+    pub cooldown_ticks_when_hurt: i32
+    /// Cooldown ticks applied after teleporting via Abyss Watcher (default `0`).
+    pub cooldown_ticks_from_abyss_watcher: i32
+    /// Cooldown ticks applied after teleporting via Pocket Wormhole (default `0`).
+    pub cooldown_ticks_from_pocket_wormhole: i32
+    /// Cooldown ticks applied after teleporting via Local Void (default `0`).
+    pub cooldown_ticks_from_local_void: i32
+    /// Cooldown ticks applied after teleporting via Void Totem (default `0`).
+    pub cooldown_ticks_from_void_totem: i32
+    /// Cooldown ticks applied after teleporting via a Waystone block (default `0`).
+    pub cooldown_ticks_from_waystone: i32
+}
+
+/// Nested `worldgen` settings matching `FWConfigModel.WorldgenSettings`.
+@derive(Copy, Eq)
+pub struct WorldgenSettings {
+    /// Whether waystones are injected into village jigsaw pools (default `true`).
+    pub generate_in_villages: bool
+    /// Whether waystones with `generated=true` are unbreakable (default `false`).
+    pub unbreakable_generated_waystones: bool
+    /// Minimum waystones allowed per village (default `1`).
+    pub min_per_village: i32
+    /// Maximum waystones allowed per village (default `1`).
+    pub max_per_village: i32
+    /// Jigsaw pool weight for injected village waystones (default `2`).
+    pub village_waystone_weight: i32
+}
+
+/// Complete `fwaystones` configuration matching every field of upstream `FWConfigModel`.
+@derive(Eq)
+pub struct FwConfig {
+    /// Village generation settings.
+    pub worldgen: WorldgenSettings
+    /// Teleportation cost settings.
+    pub teleportation_cost: CostSettings
+    /// Item required to discover a non-global waystone, or `"none"` (default `"none"`).
+    pub discover_with_item: str
+    /// Count of `discover_with_item` taken on discovery (default `0`).
+    pub take_amount_from_discover_item: i32
+    /// Whether `scroll_of_infinite_knowledge` is consumed on use in Survival (default `false`).
+    pub consume_infinite_knowledge_scroll_on_use: bool
+    /// Whether `local_void` is consumed on teleport in Survival (default `true`).
+    pub consume_local_void_on_use: bool
+    /// Whether `local_void` teleports bypass teleportation cost (default `true`).
+    pub free_local_void_teleport: bool
+    /// Whether sneak-breaking a waystone stores its data on the dropped item (default `true`).
+    pub store_waystone_data_on_sneak_break: bool
+    /// Whether using a map on a waystone discovers it (default `false`; upstream Pinlib compat).
+    pub discover_waystone_on_map_use: bool
+    /// Whether waystone owners can sneak-right-click to redeem stored item payments (default `false`).
+    pub can_owners_redeem_payments: bool
+    /// Waystone block destroy hardness (default `4.0`).
+    pub waystone_block_hardness: f32
+    /// Required pickaxe mining level (`1` stone, `2` iron, `3` diamond; default `1`).
+    pub waystone_block_required_mining_level: i32
+    /// Who is allowed to break waystones (default `.Anyone`).
+    pub permission_level_for_breaking_waystones: PermissionLevel
+    /// Who is allowed to toggle a waystone's global flag (default `.Owner`).
+    pub global_mode_toggle_permission_levels: PermissionLevel
+    /// Per-source and on-hurt teleportation cooldowns in ticks.
+    pub teleportation_cooldown: CooldownSettings
+    /// Dimensions from which teleportation is disabled (supports `*` and `ns:*`).
+    pub disable_teleportation_from_dimensions: Vec<str>
+    /// Dimensions to which teleportation is disabled (supports `*` and `ns:*`).
+    pub disable_teleportation_to_dimensions: Vec<str>
+    /// Whether dimension blacklists are ignored when source and destination match (default `true`).
+    pub ignore_dimension_blacklists_if_same_dimension: bool
+    /// Target village jigsaw pools mapped to `fwaystones` structure template names.
+    pub add_waystone_structure_piece: Vec<StructurePieceEntry>
+}
+
+/// Returns the default vanilla + optional structure-pool mapping from upstream `FWConfigModel`.
+pub fn default_structure_pieces() -> Vec<StructurePieceEntry> {
+    let out: Vec<StructurePieceEntry> = Vec.with_capacity<StructurePieceEntry>(42u64)
+    out.push(StructurePieceEntry { pool_id: "minecraft:village/desert/houses", piece: "desert_village_waystone" })
+    out.push(StructurePieceEntry { pool_id: "minecraft:village/plains/houses", piece: "village_waystone" })
+    out.push(StructurePieceEntry { pool_id: "minecraft:village/savanna/houses", piece: "village_waystone" })
+    out.push(StructurePieceEntry { pool_id: "minecraft:village/snowy/houses", piece: "village_waystone" })
+    out.push(StructurePieceEntry { pool_id: "minecraft:village/taiga/houses", piece: "village_waystone" })
+    out
+}
+
+/// Returns a `FwConfig` populated with exact upstream `FWConfigModel` defaults.
+pub fn FwConfig.defaults() -> FwConfig {
+    FwConfig {
+        worldgen: WorldgenSettings {
+            generate_in_villages: true
+            unbreakable_generated_waystones: false
+            min_per_village: 1i32
+            max_per_village: 1i32
+            village_waystone_weight: 2i32
+        }
+        teleportation_cost: CostSettings {
+            cost_type: .Level
+            cost_item: "minecraft:ender_pearl"
+            base_cost: 1i32
+            cost_per_block_distance: 0.0f32
+            cost_multiplier_between_dimensions: 1.0f32
+        }
+        discover_with_item: "none"
+        take_amount_from_discover_item: 0i32
+        consume_infinite_knowledge_scroll_on_use: false
+        consume_local_void_on_use: true
+        free_local_void_teleport: true
+        store_waystone_data_on_sneak_break: true
+        discover_waystone_on_map_use: false
+        can_owners_redeem_payments: false
+        waystone_block_hardness: 4.0f32
+        waystone_block_required_mining_level: 1i32
+        permission_level_for_breaking_waystones: .Anyone
+        global_mode_toggle_permission_levels: .Owner
+        teleportation_cooldown: CooldownSettings {
+            cooldown_ticks_when_hurt: 0i32
+            cooldown_ticks_from_abyss_watcher: 0i32
+            cooldown_ticks_from_pocket_wormhole: 0i32
+            cooldown_ticks_from_local_void: 0i32
+            cooldown_ticks_from_void_totem: 0i32
+            cooldown_ticks_from_waystone: 0i32
+        }
+        disable_teleportation_from_dimensions: Vec.new<str>()
+        disable_teleportation_to_dimensions: Vec.new<str>()
+        ignore_dimension_blacklists_if_same_dimension: true
+        add_waystone_structure_piece: default_structure_pieces()
+    }
+}
+
+/// Converts `CostType` to a compact wire byte (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn cost_type_to_u8(c: CostType) -> u8 {
+    match c {
+        .Health => 0u8,
+        .Hunger => 1u8,
+        .Level => 2u8,
+        .Experience => 3u8,
+        .Item => 4u8,
+        .None => 5u8,
+    }
+}
+
+/// Converts a compact wire byte (`0..=5`) to `CostType`.
+@budget(max_heap_allocs: 0)
+pub fn cost_type_from_u8(raw: u8) -> Option<CostType> {
+    match raw {
+        0u8 => .Some(.Health),
+        1u8 => .Some(.Hunger),
+        2u8 => .Some(.Level),
+        3u8 => .Some(.Experience),
+        4u8 => .Some(.Item),
+        5u8 => .Some(.None),
+        _ => .None,
+    }
+}
+
+/// Parses a `CostType` config string (case-insensitive ASCII).
+pub fn parse_cost_type(raw: str, fallback: CostType) -> CostType {
+    let s: str = ascii_lower(raw.trim())
+    if s == "health" { return .Health }
+    if s == "hunger" { return .Hunger }
+    if s == "level" { return .Level }
+    if s == "experience" || s == "xp" { return .Experience }
+    if s == "item" { return .Item }
+    if s == "none" || s == "free" { return .None }
+    fallback
+}
+
+/// Converts `PermissionLevel` to a compact wire byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn perm_level_to_u8(p: PermissionLevel) -> u8 {
+    match p {
+        .Owner => 0u8,
+        .Op => 1u8,
+        .Anyone => 2u8,
+        .None => 3u8,
+    }
+}
+
+/// Converts a compact wire byte (`0..=3`) to `PermissionLevel`.
+@budget(max_heap_allocs: 0)
+pub fn perm_level_from_u8(raw: u8) -> Option<PermissionLevel> {
+    match raw {
+        0u8 => .Some(.Owner),
+        1u8 => .Some(.Op),
+        2u8 => .Some(.Anyone),
+        3u8 => .Some(.None),
+        _ => .None,
+    }
+}
+
+/// Parses a `PermissionLevel` config string (case-insensitive ASCII).
+pub fn parse_permission_level(raw: str, fallback: PermissionLevel) -> PermissionLevel {
+    let s: str = ascii_lower(raw.trim())
+    if s == "owner" { return .Owner }
+    if s == "op" { return .Op }
+    if s == "anyone" { return .Anyone }
+    if s == "none" { return .None }
+    fallback
+}
+
+/// Converts `SearchType` to a compact wire byte (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn search_type_to_u8(s: SearchType) -> u8 {
+    match s {
+        .Contains => 0u8,
+        .ContainsSubsequence => 1u8,
+        .StartsWith => 2u8,
+    }
+}
+
+/// Converts a compact wire byte (`0..=2`) to `SearchType`.
+@budget(max_heap_allocs: 0)
+pub fn search_type_from_u8(raw: u8) -> Option<SearchType> {
+    match raw {
+        0u8 => .Some(.Contains),
+        1u8 => .Some(.ContainsSubsequence),
+        2u8 => .Some(.StartsWith),
+        _ => .None,
+    }
+}
+
+/// Cycles to the next `SearchType` in upstream enum order.
+@budget(max_heap_allocs: 0)
+pub fn search_type_next(s: SearchType) -> SearchType {
+    match s {
+        .Contains => .ContainsSubsequence,
+        .ContainsSubsequence => .StartsWith,
+        .StartsWith => .Contains,
+    }
+}
+
+/// Converts `TeleportSource` to a compact wire byte (`0..=4`).
+@budget(max_heap_allocs: 0)
+pub fn teleport_source_to_u8(s: TeleportSource) -> u8 {
+    match s {
+        .Waystone => 0u8,
+        .AbyssWatcher => 1u8,
+        .LocalVoid => 2u8,
+        .VoidTotem => 3u8,
+        .PocketWormhole => 4u8,
+    }
+}
+
+/// Converts a compact wire byte (`0..=4`) to `TeleportSource`.
+@budget(max_heap_allocs: 0)
+pub fn teleport_source_from_u8(raw: u8) -> Option<TeleportSource> {
+    match raw {
+        0u8 => .Some(.Waystone),
+        1u8 => .Some(.AbyssWatcher),
+        2u8 => .Some(.LocalVoid),
+        3u8 => .Some(.VoidTotem),
+        4u8 => .Some(.PocketWormhole),
+        _ => .None,
+    }
+}
+
+/// Returns the configured cooldown in ticks for `source` (always `>= 0`).
+@budget(max_heap_allocs: 0)
+pub fn cooldown_for_source(cd: CooldownSettings, source: TeleportSource) -> i32 {
+    let v: i32 = match source {
+        .Waystone => cd.cooldown_ticks_from_waystone,
+        .AbyssWatcher => cd.cooldown_ticks_from_abyss_watcher,
+        .LocalVoid => cd.cooldown_ticks_from_local_void,
+        .VoidTotem => cd.cooldown_ticks_from_void_totem,
+        .PocketWormhole => cd.cooldown_ticks_from_pocket_wormhole,
+    }
+    if v < 0i32 { 0i32 } else { v }
+}
+
+/// Returns `true` when `dim` matches an entry in the configured source or destination blacklist (`exact`, `*`, or `ns:*`).
+pub fn is_dimension_blacklisted(cfg: FwConfig, dim: str, is_source: bool) -> bool {
+    let list: [str] = if is_source {
+        cfg.disable_teleportation_from_dimensions.view_of()
+    } else {
+        cfg.disable_teleportation_to_dimensions.view_of()
+    }
+    dimension_matches_blacklist(list, dim)
+}
+
+/// Returns `true` when `dim` matches any entry in `list` (`exact`, `*`, or `ns:*`).
+@budget(max_heap_allocs: 0)
+pub fn dimension_matches_blacklist(list: [str], dim: str) -> bool {
+    let dim_colon: u64 = find_byte(dim, ':')
+    let i: u64 = 0u64
+    while i < list.len() {
+        let pat: str = list[i]
+        if pat == "*" || pat == dim {
+            return true
+        }
+        let pat_colon: u64 = find_byte(pat, ':')
+        if pat_colon < pat.len()
+            && pat.len() == pat_colon + 2u64
+            && pat.byte(pat_colon + 1u64) == '*'
+            && pat_colon == dim_colon
+            && prefix_bytes_eq(pat, dim, pat_colon)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_byte(s: str, needle: u8) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        if s.byte(i) == needle {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prefix_bytes_eq(a: str, b: str, count: u64) -> bool {
+    if a.len() < count || b.len() < count {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < count {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Lowercases ASCII bytes `A..=Z` while leaving all other UTF-8 bytes unchanged.
+pub fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn cfg_i32_clamped(key: str, fallback: i32, lo: i32, hi: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(v) = parsed else { return fallback }
+    if v < lo.to_i64() { return lo }
+    if v > hi.to_i64() { return hi }
+    v.to_i32()
+}
+
+priv fn cfg_f32_clamped(key: str, fallback: f32, lo: f32, hi: f32) -> f32 needs { marrow.Save } {
+    let v: f32 = marrow.cfg_f32(key, fallback)
+    if !std.f32.is_finite(v) {
+        return fallback
+    }
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn parse_csv_list(raw: str, max_items: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return out
+    }
+    let parts: Vec<str> = t.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() && out.len() < max_items {
+        let item: str = parts[i].trim()
+        if !item.is_empty() && item.len() <= MAX_DIM_NAME_BYTES {
+            out.push(move item)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_structure_pieces(raw: str) -> Vec<StructurePieceEntry> {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return default_structure_pieces()
+    }
+    let out: Vec<StructurePieceEntry> = Vec.new<StructurePieceEntry>()
+    let parts: Vec<str> = t.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() && out.len() < 128u64 {
+        let kv: Vec<str> = parts[i].split("=")
+        if kv.len() == 2u64 {
+            let pool: str = kv[0u64].trim()
+            let piece: str = kv[1u64].trim()
+            if !pool.is_empty() && !piece.is_empty() && pool.len() <= 256u64 && piece.len() <= 128u64 {
+                out.push(StructurePieceEntry { pool_id: move pool, piece: move piece })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Loads and validates `FwConfig` from `marrow.Save` (`fwaystones.*` keys).
+pub fn load_config() -> FwConfig needs { marrow.Save } {
+    let cfg: FwConfig = FwConfig.defaults()
+    cfg.worldgen.generate_in_villages = marrow.cfg_bool("fwaystones.worldgen.generate_in_villages", true)
+    cfg.worldgen.unbreakable_generated_waystones = marrow.cfg_bool("fwaystones.worldgen.unbreakable_generated_waystones", false)
+    let min_v: i32 = cfg_i32_clamped("fwaystones.worldgen.min_per_village", 1i32, 0i32, 64i32)
+    let max_v: i32 = cfg_i32_clamped("fwaystones.worldgen.max_per_village", 1i32, 0i32, 64i32)
+    cfg.worldgen.min_per_village = if min_v <= max_v { min_v } else { max_v }
+    cfg.worldgen.max_per_village = if min_v <= max_v { max_v } else { min_v }
+    cfg.worldgen.village_waystone_weight = cfg_i32_clamped("fwaystones.worldgen.village_waystone_weight", 2i32, 0i32, 150i32)
+
+    let ct_raw: str = marrow.Save.cfg_get("fwaystones.teleportation_cost.cost_type", "LEVEL")
+    cfg.teleportation_cost.cost_type = parse_cost_type(ct_raw, .Level)
+    let ci_raw: str = marrow.Save.cfg_get("fwaystones.teleportation_cost.cost_item", "minecraft:ender_pearl")
+    let ci_norm: str = normalize_item_id(ci_raw)
+    cfg.teleportation_cost.cost_item = if ci_norm.is_empty() { "minecraft:ender_pearl" } else { move ci_norm }
+    cfg.teleportation_cost.base_cost = cfg_i32_clamped("fwaystones.teleportation_cost.base_cost", 1i32, 0i32, 1_000_000i32)
+    cfg.teleportation_cost.cost_per_block_distance = cfg_f32_clamped("fwaystones.teleportation_cost.cost_per_block_distance", 0.0f32, 0.0f32, 1000.0f32)
+    cfg.teleportation_cost.cost_multiplier_between_dimensions = cfg_f32_clamped("fwaystones.teleportation_cost.cost_multiplier_between_dimensions", 1.0f32, 0.0f32, 1000.0f32)
+
+    let di_raw: str = marrow.Save.cfg_get("fwaystones.discover_with_item", "none")
+    let di_norm: str = normalize_item_id(di_raw)
+    cfg.discover_with_item = if di_norm.is_empty() { "none" } else { move di_norm }
+    cfg.take_amount_from_discover_item = cfg_i32_clamped("fwaystones.take_amount_from_discover_item", 0i32, 0i32, 2304i32)
+
+    cfg.consume_infinite_knowledge_scroll_on_use = marrow.cfg_bool("fwaystones.consume_infinite_knowledge_scroll_on_use", false)
+    cfg.consume_local_void_on_use = marrow.cfg_bool("fwaystones.consume_local_void_on_use", true)
+    cfg.free_local_void_teleport = marrow.cfg_bool("fwaystones.free_local_void_teleport", true)
+    cfg.store_waystone_data_on_sneak_break = marrow.cfg_bool("fwaystones.store_waystone_data_on_sneak_break", true)
+    cfg.discover_waystone_on_map_use = marrow.cfg_bool("fwaystones.discover_waystone_on_map_use", false)
+    cfg.can_owners_redeem_payments = marrow.cfg_bool("fwaystones.can_owners_redeem_payments", false)
+    cfg.waystone_block_hardness = cfg_f32_clamped("fwaystones.waystone_block_hardness", 4.0f32, -1.0f32, 1000.0f32)
+    cfg.waystone_block_required_mining_level = cfg_i32_clamped("fwaystones.waystone_block_required_mining_level", 1i32, 0i32, 4i32)
+
+    let brk_raw: str = marrow.Save.cfg_get("fwaystones.permission_level_for_breaking_waystones", "ANYONE")
+    cfg.permission_level_for_breaking_waystones = parse_permission_level(brk_raw, .Anyone)
+    let glb_raw: str = marrow.Save.cfg_get("fwaystones.global_mode_toggle_permission_levels", "OWNER")
+    cfg.global_mode_toggle_permission_levels = parse_permission_level(glb_raw, .Owner)
+
+    cfg.teleportation_cooldown.cooldown_ticks_when_hurt = cfg_i32_clamped("fwaystones.teleportation_cooldown.cooldown_ticks_when_hurt", 0i32, 0i32, 72_000i32)
+    cfg.teleportation_cooldown.cooldown_ticks_from_abyss_watcher = cfg_i32_clamped("fwaystones.teleportation_cooldown.cooldown_ticks_from_abyss_watcher", 0i32, 0i32, 72_000i32)
+    cfg.teleportation_cooldown.cooldown_ticks_from_pocket_wormhole = cfg_i32_clamped("fwaystones.teleportation_cooldown.cooldown_ticks_from_pocket_wormhole", 0i32, 0i32, 72_000i32)
+    cfg.teleportation_cooldown.cooldown_ticks_from_local_void = cfg_i32_clamped("fwaystones.teleportation_cooldown.cooldown_ticks_from_local_void", 0i32, 0i32, 72_000i32)
+    cfg.teleportation_cooldown.cooldown_ticks_from_void_totem = cfg_i32_clamped("fwaystones.teleportation_cooldown.cooldown_ticks_from_void_totem", 0i32, 0i32, 72_000i32)
+    cfg.teleportation_cooldown.cooldown_ticks_from_waystone = cfg_i32_clamped("fwaystones.teleportation_cooldown.cooldown_ticks_from_waystone", 0i32, 0i32, 72_000i32)
+
+    let from_raw: str = marrow.Save.cfg_get("fwaystones.disable_teleportation_from_dimensions", "")
+    cfg.disable_teleportation_from_dimensions = parse_csv_list(from_raw, 256u64)
+    let to_raw: str = marrow.Save.cfg_get("fwaystones.disable_teleportation_to_dimensions", "")
+    cfg.disable_teleportation_to_dimensions = parse_csv_list(to_raw, 256u64)
+    cfg.ignore_dimension_blacklists_if_same_dimension = marrow.cfg_bool("fwaystones.ignore_dimension_blacklists_if_same_dimension", true)
+
+    let sp_raw: str = marrow.Save.cfg_get("fwaystones.add_waystone_structure_piece", "")
+    cfg.add_waystone_structure_piece = parse_structure_pieces(sp_raw)
+    cfg
+}

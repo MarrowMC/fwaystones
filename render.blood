@@ -1,0 +1,280 @@
+namespace fwaystones
+
+// Live 3D `WaystoneBlockEntityRenderer` equivalent:
+// Renders the animated, 3D-extruded `fwaystones:abyss_watcher` floating above
+// every active waystone at `(x + 0.5, y + 1.75, z + 0.5)` scaled by `0.5` and
+// rotated around Y by `(90 - looking_rot_r)` degrees (matching upstream's
+// `scale(0.5); translate(1, 3.5, 1); mulPose(YN(rot)); mulPose(YP(90))`).
+//
+// Lazily loads `assets/fwaystones/textures/item/abyss_watcher.png` (16x128,
+// 8 frames of 16x16, `frametime: 3`), uploads 1 RGBA8 texture and 1 extruded
+// `Vertex32` mesh, and draws all visible active waystones in one instanced call
+// with zero steady-state heap allocations.
+
+/// Maximum squared camera distance (blocks^2) for rendering floating Abyss Watchers (`64 * 64`).
+pub const RENDER_MAX_DIST_SQ: f64 = 4096.0f64
+
+/// Maximum active waystone instances emitted per frame in one fixed stack batch.
+pub const RENDER_BATCH_CAP: u64 = 128u64
+
+/// Animation ticks per frame for `abyss_watcher.png.mcmeta` (`frametime: 3`).
+pub const ABYSS_FRAME_TICKS: u64 = 3u64
+
+/// Cached GPU handles for the floating Abyss Watcher mesh and animated sprite strip.
+@derive(Copy, Eq)
+pub struct WatcherRenderCache {
+    /// Uploaded `Vertex32` mesh handle (`0` when not uploaded).
+    pub mesh_id: u32
+    /// Uploaded `16x(16*frames)` RGBA8 texture handle (`0` when not uploaded).
+    pub tex_id: u32
+    /// Number of vertical `16x16` frames in the uploaded sprite strip.
+    pub frame_count: u32
+    /// True after a load attempt failed so we do not retry/allocate every frame.
+    pub load_failed: bool
+}
+
+/// Returns an empty `WatcherRenderCache`.
+@budget(max_heap_allocs: 0)
+pub fn WatcherRenderCache.new() -> WatcherRenderCache {
+    WatcherRenderCache {
+        mesh_id: 0u32
+        tex_id: 0u32
+        frame_count: 1u32
+        load_failed: false
+    }
+}
+
+/// Releases any live GPU mesh and texture handles held by `cache`.
+pub fn watcher_render_destroy(mut cache: WatcherRenderCache) needs { marrow.Gpu } {
+    if cache.mesh_id != 0u32 {
+        let _: bool = marrow.Gpu.mesh_unregister(cache.mesh_id)
+        cache.mesh_id = 0u32
+    }
+    if cache.tex_id != 0u32 {
+        let _: bool = marrow.Gpu.tex_destroy(cache.tex_id)
+        cache.tex_id = 0u32
+    }
+    cache.frame_count = 1u32
+    cache.load_failed = false
+}
+
+/// Builds a centered 1-pixel-thick extruded `Vertex32` mesh from a `16x16` RGBA8 frame,
+/// culling internal faces between adjacent opaque pixels.
+pub fn build_extruded_item_mesh(rgba: [u8], width: u32, height: u32) -> mesh.Vertex32Builder {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(512u64, 768u64)
+    if width != 16u32 || height < 16u32 || rgba.len() < 16u64 * 16u64 * 4u64 {
+        return b
+    }
+    let py: u32 = 0u32
+    while py < 16u32 {
+        let px: u32 = 0u32
+        while px < 16u32 {
+            if pixel_opaque(rgba, px, py) {
+                // Only emit faces exposed to transparent pixels or the 16x16 border.
+                let mask: u8 = mesh.FACE_MASK_NORTH | mesh.FACE_MASK_SOUTH
+                if py == 0u32 || !pixel_opaque(rgba, px, py - 1u32) {
+                    mask = mask | mesh.FACE_MASK_UP
+                }
+                if py == 15u32 || !pixel_opaque(rgba, px, py + 1u32) {
+                    mask = mask | mesh.FACE_MASK_DOWN
+                }
+                if px == 0u32 || !pixel_opaque(rgba, px - 1u32, py) {
+                    mask = mask | mesh.FACE_MASK_WEST
+                }
+                if px == 15u32 || !pixel_opaque(rgba, px + 1u32, py) {
+                    mask = mask | mesh.FACE_MASK_EAST
+                }
+                // Centered in `[-8, +8]` pixel space so rotation occurs around the item's center.
+                let x0: f32 = px.to_f32() - 8.0f32
+                let x1: f32 = x0 + 1.0f32
+                let y1: f32 = 8.0f32 - py.to_f32()
+                let y0: f32 = y1 - 1.0f32
+                let z0: f32 = -0.5f32
+                let z1: f32 = 0.5f32
+                // Normalized [0, 1] UV of this single pixel (slightly inset to avoid bleed).
+                let u0: f32 = (px.to_f32() + 0.05f32) / 16.0f32
+                let u1: f32 = (px.to_f32() + 0.95f32) / 16.0f32
+                let v0: f32 = (py.to_f32() + 0.05f32) / 16.0f32
+                let v1: f32 = (py.to_f32() + 0.95f32) / 16.0f32
+                let uv: mesh.SpriteUv = mesh.SpriteUv.new(u0, v0, u1, v1)
+                let uvs: mesh.FaceUvs = mesh.FaceUvs.uniform(uv)
+                let _: u32 = mesh.Vertex32Builder.emit_box_px(
+                    mut b, x0, y0, z0, x1, y1, z1, uvs, mask, 0u8, 0u8,
+                )
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+    b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pixel_opaque(rgba: [u8], x: u32, y: u32) -> bool {
+    let idx: u64 = (y.to_u64() * 16u64 + x.to_u64()) * 4u64 + 3u64
+    idx < rgba.len() && rgba[idx] >= 16u8
+}
+
+priv fn ensure_watcher_uploaded(mut cache: WatcherRenderCache) -> bool needs { marrow.Assets, marrow.Gpu } {
+    if cache.mesh_id != 0u32 && cache.tex_id != 0u32 {
+        return true
+    }
+    if cache.load_failed {
+        return false
+    }
+    let path_h: u64 = content.id_hash_full(ASSET_ABYSS_WATCHER_PNG)
+    let empty: [u8; 0] = []
+    let need_i: i64 = marrow.Assets.read_asset(path_h, mut empty)
+    if need_i <= 0i64 || need_i > 262_144i64 {
+        cache.load_failed = true
+        return false
+    }
+    let png: Vec<u8> = Vec.filled<u8>(need_i.to_u64(), 0u8)
+    let got: i64 = marrow.Assets.read_asset(path_h, mut png.view_of_mut())
+    if got != need_i {
+        cache.load_failed = true
+        return false
+    }
+    let decoded: Option<image.RgbaImage> = try {
+        .Some(image.decode_png_rgba8(png.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(img) = decoded else {
+        cache.load_failed = true
+        return false
+    }
+    if img.width != 16u32 || img.height < 16u32 || (img.height % 16u32) != 0u32 || img.height > marrow.GPU_TEX_MAX_DIM {
+        cache.load_failed = true
+        return false
+    }
+    let frames: u32 = img.height / 16u32
+    let vb: mesh.Vertex32Builder = build_extruded_item_mesh(img.pixels.view_of(), img.width, img.height)
+    if vb.verts.is_empty() || vb.indices.is_empty() {
+        cache.load_failed = true
+        return false
+    }
+    let tex_id: u32 = marrow.Gpu.texture_upload_rgba8(img.width, img.height, img.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+    if tex_id == 0u32 {
+        cache.load_failed = true
+        return false
+    }
+    let mesh_h: u64 = content.id_hash_full("fwaystones:mesh/abyss_watcher_ber")
+    let mesh_id: u32 = marrow.Gpu.mesh_upload_v32(mesh_h, vb.verts.view_of(), vb.indices.view_of(), 0u32)
+    if mesh_id == 0u32 {
+        let _: bool = marrow.Gpu.tex_destroy(tex_id)
+        cache.load_failed = true
+        return false
+    }
+    if !marrow.Gpu.mesh_set_texture(mesh_id, tex_id) {
+        let _: bool = marrow.Gpu.mesh_unregister(mesh_id)
+        let _: bool = marrow.Gpu.tex_destroy(tex_id)
+        cache.load_failed = true
+        return false
+    }
+    cache.mesh_id = mesh_id
+    cache.tex_id = tex_id
+    cache.frame_count = frames
+    true
+}
+
+/// Computes the normalized `u16` UV sub-rectangle `[u0, v0, u1, v1]` for animation `tick` and `frame_count`.
+@budget(max_heap_allocs: 0)
+pub fn watcher_frame_uv_rect(tick: u64, frame_count: u32) -> [u16; 4] {
+    let fc: u64 = if frame_count == 0u32 { 1u64 } else { frame_count.to_u64() }
+    if fc == 1u64 {
+        return [0u16, 0u16, 65535u16, 65535u16]
+    }
+    let f: u64 = (tick / ABYSS_FRAME_TICKS) % fc
+    let v0: u16 = ((f * 65535u64) / fc).to_u16()
+    let v1: u16 = (((f + 1u64) * 65535u64) / fc).to_u16()
+    [0u16, v0, 65535u16, v1]
+}
+
+/// Builds a single camera-relative `MeshInstance` for an active waystone's floating Abyss Watcher.
+@budget(max_heap_allocs: 0)
+pub fn make_watcher_instance(
+    w: WaystoneRecord,
+    cam: marrow.CameraPose,
+    uv_rect: [u16; 4],
+    block_light: u8,
+    sky_light: u8,
+) -> marrow.MeshInstance {
+    let rx: f32 = ((w.x.to_f64() + 0.5f64) - cam.x).to_f32()
+    let ry: f32 = ((w.y.to_f64() + 1.75f64) - cam.y).to_f32()
+    let rz: f32 = ((w.z.to_f64() + 0.5f64) - cam.z).to_f32()
+    // Upstream: mulPose(Axis.YN.rotationDegrees(rot)); mulPose(Axis.YP.rotationDegrees(90))
+    let deg: f32 = 90.0f32 - w.looking_rot_r
+    let half_rad: f32 = deg * (3.14159265f32 / 360.0f32)
+    let qy: f32 = std.f32.sin(half_rad)
+    let qw: f32 = std.f32.cos(half_rad)
+    marrow.MeshInstance {
+        rel_pos_sx: [rx, ry, rz, 0.5f32]
+        quat: [0.0f32, qy, 0.0f32, qw]
+        scale_yz: [0.5f32, 0.5f32]
+        uv_rect
+        rgba_le: 0xFFFF_FFFFu32
+        light_mat: [block_light, sky_light, 180u8, 255u8]
+        meta: [0u16, 0u16, marrow.MESH_FLAG_UNSHADED, 0u16]
+    }
+}
+
+/// Renders all visible active waystones' floating Abyss Watchers for the current frame.
+pub fn render_active_watchers(
+    mut cache: WatcherRenderCache,
+    waystones: [WaystoneRecord],
+    tick: u64,
+) needs { marrow.Assets, marrow.Gpu, marrow.WorldRead } {
+    if waystones.is_empty() {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return
+    }
+    // Fast check before attempting lazy asset upload.
+    let any_visible: bool = false
+    let ci: u64 = 0u64
+    while ci < waystones.len() {
+        if waystones[ci].dim == cam.dim && waystone_is_active(waystones[ci]) {
+            let dx: f64 = (waystones[ci].x.to_f64() + 0.5f64) - cam.x
+            let dy: f64 = (waystones[ci].y.to_f64() + 1.75f64) - cam.y
+            let dz: f64 = (waystones[ci].z.to_f64() + 0.5f64) - cam.z
+            if dx * dx + dy * dy + dz * dz <= RENDER_MAX_DIST_SQ {
+                any_visible = true
+                break
+            }
+        }
+        ci += 1u64
+    }
+    if !any_visible {
+        return
+    }
+    if !ensure_watcher_uploaded(mut cache) {
+        return
+    }
+    let uv_rect: [u16; 4] = watcher_frame_uv_rect(tick, cache.frame_count)
+    let batch: [marrow.MeshInstance; 128] = [marrow.MeshInstance.identity(); 128]
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < waystones.len() {
+        if waystones[i].dim == cam.dim && waystone_is_active(waystones[i]) {
+            let dx: f64 = (waystones[i].x.to_f64() + 0.5f64) - cam.x
+            let dy: f64 = (waystones[i].y.to_f64() + 1.75f64) - cam.y
+            let dz: f64 = (waystones[i].z.to_f64() + 0.5f64) - cam.z
+            if dx * dx + dy * dy + dz * dz <= RENDER_MAX_DIST_SQ {
+                let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(cam.dim, waystones[i].x, waystones[i].y + 1i32, waystones[i].z)
+                batch[count] = make_watcher_instance(waystones[i], cam, uv_rect, bl, sl)
+                count += 1u64
+                if count == RENDER_BATCH_CAP {
+                    marrow.Gpu.mesh_draw_instanced(cache.mesh_id, batch[0u64..count])
+                    count = 0u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if count > 0u64 {
+        marrow.Gpu.mesh_draw_instanced(cache.mesh_id, batch[0u64..count])
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " P ",
+    "PSP",
+    " P "
+  ],
+  "key": {
+    "P": "minecraft:blaze_powder",
+    "S": "fwaystones:abyss_watcher"
+  },
+  "result": {
+    "id": "fwaystones:local_void",
+    "count": 1
+  }
+}

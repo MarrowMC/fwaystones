@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "#P#",
+    "PPP",
+    "#P#"
+  ],
+  "key": {
+    "P": "minecraft:paper",
+    "#": "minecraft:stick"
+  },
+  "result": {
+    "id": "fwaystones:waystone_scroll",
+    "count": 1
+  }
+}
