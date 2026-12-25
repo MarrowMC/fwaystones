@@ -78,6 +78,8 @@ pub struct LiveState {
     pub debugger_tip_idx: u8
     /// Number of village jigsaw pool entries registered in the current world.
     pub jigsaw_added_count: u32
+    /// Deferred in-world item drops awaiting retry on `on_server_tick` (persisted under `SAVE_KEY_PENDING_DROPS`).
+    pub pending_drops: Vec<PendingDrop>
 }
 
 /// Creates a fresh default `LiveState`.
@@ -101,6 +103,7 @@ pub fn LiveState.new() -> LiveState {
         mining_dirty: false
         debugger_tip_idx: 1u8
         jigsaw_added_count: 0u32
+        pending_drops: Vec.new<PendingDrop>()
     }
 }
 
@@ -669,16 +672,131 @@ priv fn republish_all_meta(st: LiveState) needs { marrow.WorldWrite } {
     }
 }
 
-priv fn drop_item_at(dim: i32, x: f64, y: f64, z: f64, full_hash: u64, meta_id: u32, amount: i64) needs { marrow.WorldWrite } {
+/// Drops `amount` items in chunks of at most 64 and returns any undropped remainder
+/// when `WorldWrite.drop_item` returns `ENTITY_NULL` (for example when the command ring is full).
+priv fn drop_item_at_rem(dim: i32, x: f64, y: f64, z: f64, full_hash: u64, meta_id: u32, amount: i64) -> i64 needs { marrow.WorldWrite } {
     if full_hash == 0u64 || amount <= 0i64 {
-        return
+        return 0i64
     }
     let rem: i64 = amount
     while rem > 0i64 {
         let chunk: i64 = if rem > 64i64 { 64i64 } else { rem }
         let rs: resource.ResourceStack = make_drop_stack(full_hash, meta_id, chunk)
-        let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, marrow.Vec3d { x, y, z }, rs)
+        let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, marrow.Vec3d { x, y, z }, rs)
+        if ai.EntityId.is_null(eid) {
+            return rem
+        }
         rem -= chunk
+    }
+    0i64
+}
+
+/// Queues an undropped item remainder for retry on subsequent server ticks (and persistence across reload).
+priv fn enqueue_pending_drop(
+    mut st: LiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    full_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) needs { marrow.Core, marrow.Save } {
+    if full_hash == 0u64 || amount <= 0i64 {
+        return
+    }
+    let mid: u32 = if meta_id >= component.BLOOD_META_ID_MIN && meta_id <= component.BLOOD_META_ID_MAX {
+        meta_id
+    } else {
+        0u32
+    }
+    let max_amt: i64 = PENDING_DROP_MAX_AMOUNT.to_i64()
+    let rem: i64 = amount
+    let i: u64 = 0u64
+    while i < st.pending_drops.len() && rem > 0i64 {
+        let cur: PendingDrop = st.pending_drops[i]
+        if cur.dim == dim && cur.x == x && cur.y == y && cur.z == z
+            && cur.item_hash == full_hash && cur.meta_id == mid
+            && cur.amount < PENDING_DROP_MAX_AMOUNT
+        {
+            let room: i64 = (PENDING_DROP_MAX_AMOUNT - cur.amount).to_i64()
+            let add: i64 = if rem < room { rem } else { room }
+            st.pending_drops[i].amount = cur.amount + add.to_u32()
+            rem -= add
+        }
+        i += 1u64
+    }
+    while rem > 0i64 && st.pending_drops.len() < SAVE_DROPS_MAX_ENTRIES {
+        let add: i64 = if rem < max_amt { rem } else { max_amt }
+        st.pending_drops.push(PendingDrop {
+            dim,
+            x,
+            y,
+            z,
+            item_hash: full_hash,
+            meta_id: mid,
+            amount: add.to_u32(),
+        })
+        rem -= add
+    }
+    if rem > 0i64 {
+        marrow.Core.log(.Error, "[fwaystones] pending_drops queue full; could not defer item drop")
+    }
+    mark_dirty(mut st)
+}
+
+/// Retries queued item drops in FIFO order, stopping on the first host rejection.
+priv fn flush_pending_drops(mut st: LiveState) needs { marrow.WorldWrite, marrow.Save } {
+    if st.pending_drops.is_empty() {
+        return
+    }
+    let changed: bool = false
+    let consumed: u64 = 0u64
+    while consumed < st.pending_drops.len() {
+        let d: PendingDrop = st.pending_drops[consumed]
+        let mid: u32 = 0u32
+        if d.meta_id != 0u32 {
+            if component.ComponentInternTable.lookup_by_id(st.meta, d.meta_id) is .Some(raw) {
+                if !raw.is_empty() && raw.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+                    if !marrow.WorldWrite.component_intern(d.meta_id, raw) {
+                        break
+                    }
+                    mid = d.meta_id
+                }
+            }
+        }
+        let rem: i64 = drop_item_at_rem(
+            d.dim,
+            d.x.to_f64() + 0.5f64,
+            d.y.to_f64() + 0.5f64,
+            d.z.to_f64() + 0.5f64,
+            d.item_hash,
+            mid,
+            d.amount.to_i64(),
+        )
+        if rem <= 0i64 {
+            consumed += 1u64
+            changed = true
+        } else {
+            if rem < d.amount.to_i64() {
+                st.pending_drops[consumed].amount = rem.to_u32()
+                changed = true
+            }
+            break
+        }
+    }
+    if consumed > 0u64 {
+        let keep_n: u64 = st.pending_drops.len() - consumed
+        let next: Vec<PendingDrop> = Vec.with_capacity<PendingDrop>(keep_n)
+        let i: u64 = consumed
+        while i < st.pending_drops.len() {
+            next.push(st.pending_drops[i])
+            i += 1u64
+        }
+        st.pending_drops = move next
+    }
+    if changed {
+        mark_dirty(mut st)
     }
 }
 
@@ -1354,10 +1472,12 @@ priv fn persist_state(mut st: LiveState) needs { marrow.Core, marrow.Save } {
     let ok_w: bool = marrow.Save.save_blob(SAVE_KEY_WORLD, wbytes.view_of())
     let mbytes: Vec<u8> = encode_meta_save(st.meta)
     let ok_m: bool = marrow.Save.save_blob(SAVE_KEY_META, mbytes.view_of())
-    if ok_w && ok_m {
+    let dbytes: Vec<u8> = encode_pending_drops(st.pending_drops.view_of())
+    let ok_d: bool = marrow.Save.save_blob(SAVE_KEY_PENDING_DROPS, dbytes.view_of())
+    if ok_w && ok_m && ok_d {
         st.dirty = false
     } else {
-        marrow.Core.log(.Warn, "[fwaystones] failed saving world/meta blob")
+        marrow.Core.log(.Warn, "[fwaystones] failed saving world/meta/pending_drops blob")
     }
 }
 
@@ -1460,6 +1580,22 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
         sl[0u64].meta = component.ComponentInternTable.new_blood_range()
     }
 
+    let (d_present, d_opt): (bool, Option<Vec<u8>>) = load_blob_checked(SAVE_KEY_PENDING_DROPS, SAVE_DROPS_MAX_BYTES)
+    if !d_present {
+        sl[0u64].pending_drops.clear()
+    } else if d_opt is .Some(draw) {
+        match decode_pending_drops(draw.view_of()) {
+            .Some(drops) => { sl[0u64].pending_drops = move drops },
+            .None => {
+                marrow.Core.log(.Error, "[fwaystones] corrupt pending_drops save blob; clearing queue")
+                sl[0u64].pending_drops.clear()
+            },
+        }
+    } else {
+        marrow.Core.log(.Error, "[fwaystones] unreadable pending_drops save blob; clearing queue")
+        sl[0u64].pending_drops.clear()
+    }
+
     // Seed local singleplayer mirror from loaded store.
     let i: u64 = 0u64
     while i < sl[0u64].store.waystones.len() {
@@ -1519,9 +1655,10 @@ pub fn on_player_leave() needs { marrow.Core } {
 
 /// Server tick: applies pending mining overrides, decrements cooldowns, emits ambient particles,
 /// and validates open screen reach/held items.
-pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    flush_pending_drops(mut sl[0u64])
     if sl[0u64].mining_dirty {
         apply_mining_overrides(mut sl[0u64])
     }
@@ -1851,20 +1988,29 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                     return
                 }
             }
-            marrow.Core.suppress_vanilla_drops()
             let by: i32 = if u_upper { ev.y - 1i32 } else { ev.y }
             let other_y: i32 = if u_upper { by } else { by + 1i32 }
-            if !committed && is_waystone_block_present(ev.dim, ev.x, other_y, ev.z) {
-                marrow.WorldWrite.set_block(ev.dim, ev.x, other_y, ev.z, 0u32)
-            }
-            if !committed && !creative && ev.player_id != 0u32 && can_harvest {
+            let u_should_drop: bool = !committed && !creative && ev.player_id != 0u32 && can_harvest
+            if u_should_drop {
                 let dx: f64 = ev.x.to_f64() + 0.5f64
                 let dy: f64 = (by + 1i32).to_f64() + 0.5f64
                 let dz: f64 = ev.z.to_f64() + 0.5f64
-                drop_item_at(ev.dim, dx, dy, dz, variant_hash(uv), 0u32, 1i64)
-                if u_mossy {
-                    drop_item_at(ev.dim, dx, dy, dz, content.id_hash_full(ITEM_VINE), 0u32, 1i64)
+                if drop_item_at_rem(ev.dim, dx, dy, dz, variant_hash(uv), 0u32, 1i64) > 0i64 {
+                    marrow.Core.cancel_event()
+                    release_state(move lease)
+                    return
                 }
+                if u_mossy {
+                    let vine_h: u64 = content.id_hash_full(ITEM_VINE)
+                    let vrem: i64 = drop_item_at_rem(ev.dim, dx, dy, dz, vine_h, 0u32, 1i64)
+                    if vrem > 0i64 {
+                        enqueue_pending_drop(mut sl[0u64], ev.dim, ev.x, by + 1i32, ev.z, vine_h, 0u32, vrem)
+                    }
+                }
+            }
+            marrow.Core.suppress_vanilla_drops()
+            if !committed && is_waystone_block_present(ev.dim, ev.x, other_y, ev.z) {
+                marrow.WorldWrite.set_block(ev.dim, ev.x, other_y, ev.z, 0u32)
             }
         }
         release_state(move lease)
@@ -1879,6 +2025,41 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             release_state(move lease)
             return
         }
+    }
+
+    // Drop exact 1 waystone (+ 1 vine if mossy) for a Survival player harvest with a valid tool.
+    // Passive removals (/setblock air, affectNeighborsAfterRemoval, paired-half set_block) carry
+    // player_id == 0 and no EV_FLAG_CAN_HARVEST, so they still drop nothing; nested paired-half
+    // breaks also land in the unregistered branch above (which requires !committed).
+    let should_drop: bool = !creative && ev.player_id != 0u32 && can_harvest
+    let keep_data: bool = sl[0u64].cfg.store_waystone_data_on_sneak_break && sneaking
+    let dropped_ws: bool = false
+    if should_drop && !committed {
+        // Attempt the primary waystone drop before removing state so a full command ring cancels cleanly.
+        let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
+        let drop_mid: u32 = 0u32
+        if keep_data {
+            let patch: component.ComponentPatch = build_waystone_item_patch(snap)
+            let mid_opt: Option<u32> = match merge_patch_onto(marrow.META_ID_EMPTY, patch) {
+                .Some(m) => .Some(m),
+                .None => intern_and_publish_patch(mut sl[0u64], patch),
+            }
+            let .Some(m) = mid_opt else {
+                marrow.Core.cancel_event()
+                release_state(move lease)
+                return
+            }
+            drop_mid = m
+        }
+        let dx: f64 = snap.x.to_f64() + 0.5f64
+        let dy: f64 = (snap.y + 1i32).to_f64() + 0.5f64
+        let dz: f64 = snap.z.to_f64() + 0.5f64
+        if drop_item_at_rem(snap.dim, dx, dy, dz, variant_hash(snap.variant), drop_mid, 1i64) > 0i64 {
+            marrow.Core.cancel_event()
+            release_state(move lease)
+            return
+        }
+        dropped_ws = true
     }
 
     let wid: WaystoneId = sl[0u64].store.waystones[idx].id
@@ -1907,20 +2088,45 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         }
     }
 
-    // Drop exact 1 waystone (+ 1 vine if mossy) when harvested with a valid tool in Survival.
-    if !committed && !creative && ev.player_id != 0u32 && can_harvest {
-        let drop_mid: u32 = if sl[0u64].cfg.store_waystone_data_on_sneak_break && sneaking {
-            let patch: component.ComponentPatch = build_waystone_item_patch(removed)
-            merge_patch_onto(marrow.META_ID_EMPTY, patch) ?? (intern_and_publish_patch(mut sl[0u64], patch) ?? 0u32)
-        } else {
-            0u32
-        }
+    if should_drop {
+        let drop_y: i32 = removed.y + 1i32
         let dx: f64 = removed.x.to_f64() + 0.5f64
-        let dy: f64 = (removed.y + 1i32).to_f64() + 0.5f64
+        let dy: f64 = drop_y.to_f64() + 0.5f64
         let dz: f64 = removed.z.to_f64() + 0.5f64
-        drop_item_at(removed.dim, dx, dy, dz, variant_hash(removed.variant), drop_mid, 1i64)
+        if !dropped_ws {
+            // Committed break cannot be cancelled; defer into persisted pending_drops if enqueue fails.
+            let ws_h: u64 = variant_hash(removed.variant)
+            let queued_mid: u32 = 0u32
+            let meta_ready: bool = true
+            if keep_data {
+                let patch: component.ComponentPatch = build_waystone_item_patch(removed)
+                if component.ComponentInternTable.intern_patch(mut sl[0u64].meta, patch) is .Some(mid) {
+                    queued_mid = mid
+                    if mid != 0u32 {
+                        meta_ready = false
+                        if component.ComponentInternTable.lookup_by_id(sl[0u64].meta, mid) is .Some(raw) {
+                            if !raw.is_empty() && raw.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+                                meta_ready = marrow.WorldWrite.component_intern(mid, raw)
+                            }
+                        }
+                    }
+                }
+            }
+            if !meta_ready {
+                enqueue_pending_drop(mut sl[0u64], removed.dim, removed.x, drop_y, removed.z, ws_h, queued_mid, 1i64)
+            } else {
+                let wrem: i64 = drop_item_at_rem(removed.dim, dx, dy, dz, ws_h, queued_mid, 1i64)
+                if wrem > 0i64 {
+                    enqueue_pending_drop(mut sl[0u64], removed.dim, removed.x, drop_y, removed.z, ws_h, queued_mid, wrem)
+                }
+            }
+        }
         if removed.mossy {
-            drop_item_at(removed.dim, dx, dy, dz, content.id_hash_full(ITEM_VINE), 0u32, 1i64)
+            let vine_h: u64 = content.id_hash_full(ITEM_VINE)
+            let vrem: i64 = drop_item_at_rem(removed.dim, dx, dy, dz, vine_h, 0u32, 1i64)
+            if vrem > 0i64 {
+                enqueue_pending_drop(mut sl[0u64], removed.dim, removed.x, drop_y, removed.z, vine_h, 0u32, vrem)
+            }
         }
     }
 
@@ -2059,20 +2265,26 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     // Remove moss with `minecraft:shears` and drop 1 `minecraft:vine` at `y + 2`.
     if held_h == content.id_hash_full(ITEM_SHEARS) {
         if sl[0u64].store.waystones[idx].mossy {
-            sl[0u64].store.waystones[idx].mossy = false
-            let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
-            sync_waystone_blockstates(snap, true)
-            drop_item_at(
-                snap.dim,
-                snap.x.to_f64() + 0.5f64,
-                (snap.y + 2i32).to_f64() + 0.5f64,
-                snap.z.to_f64() + 0.5f64,
+            let sdim: i32 = sl[0u64].store.waystones[idx].dim
+            let sx: i32 = sl[0u64].store.waystones[idx].x
+            let sy: i32 = sl[0u64].store.waystones[idx].y
+            let sz: i32 = sl[0u64].store.waystones[idx].z
+            let vrem: i64 = drop_item_at_rem(
+                sdim,
+                sx.to_f64() + 0.5f64,
+                (sy + 2i32).to_f64() + 0.5f64,
+                sz.to_f64() + 0.5f64,
                 content.id_hash_full(ITEM_VINE),
                 0u32,
                 1i64,
             )
-            mark_dirty(mut sl[0u64])
-            broadcast_waystones(mut sl[0u64])
+            if vrem == 0i64 {
+                sl[0u64].store.waystones[idx].mossy = false
+                let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
+                sync_waystone_blockstates(snap, true)
+                mark_dirty(mut sl[0u64])
+                broadcast_waystones(mut sl[0u64])
+            }
         }
         marrow.Core.cancel_event()
         release_state(move lease)
@@ -2100,12 +2312,31 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
             let dy: f64 = (sl[0u64].store.waystones[idx].y + 2i32).to_f64() + 0.5f64
             let dz: f64 = sl[0u64].store.waystones[idx].z.to_f64() + 0.5f64
             let pays: Vec<PaymentEntry> = std.mem.take<Vec<PaymentEntry>>(mut sl[0u64].store.waystones[idx].payments)
+            let leftover: Vec<PaymentEntry> = Vec.new<PaymentEntry>()
+            let blocked: bool = false
+            let changed: bool = false
             let pi: u64 = 0u64
             while pi < pays.len() {
-                drop_item_at(dim, dx, dy, dz, pays[pi].item_hash, 0u32, pays[pi].count.to_i64())
+                let pe: PaymentEntry = pays[pi]
+                if blocked {
+                    leftover.push(pe)
+                } else {
+                    let want: i64 = pe.count.to_i64()
+                    let rem: i64 = drop_item_at_rem(dim, dx, dy, dz, pe.item_hash, 0u32, want)
+                    if rem < want {
+                        changed = true
+                    }
+                    if rem > 0i64 {
+                        leftover.push(PaymentEntry { item_hash: pe.item_hash, count: rem.to_u32() })
+                        blocked = true
+                    }
+                }
                 pi += 1u64
             }
-            mark_dirty(mut sl[0u64])
+            sl[0u64].store.waystones[idx].payments = move leftover
+            if changed {
+                mark_dirty(mut sl[0u64])
+            }
         }
         marrow.Core.cancel_event()
         release_state(move lease)

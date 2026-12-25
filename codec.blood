@@ -22,6 +22,36 @@ pub const SAVE_META_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 /// Maximum number of persisted `MCP1` meta entries.
 pub const SAVE_META_MAX_ENTRIES: u64 = 4096u64
 
+/// Magic word `"FWPD"` (little-endian) for the pending-drops save blob.
+pub const SAVE_DROPS_MAGIC: u32 = 0x4450_5746u32
+/// Current pending-drops save blob format version.
+pub const SAVE_DROPS_VERSION: u16 = 1u16
+/// Maximum number of persisted deferred item drops.
+pub const SAVE_DROPS_MAX_ENTRIES: u64 = 1024u64
+/// Maximum accepted pending-drops save blob size (`64 KiB`).
+pub const SAVE_DROPS_MAX_BYTES: u64 = 64u64 * 1024u64
+/// Maximum item count accepted in a single `PendingDrop` entry (`i32::MAX`).
+pub const PENDING_DROP_MAX_AMOUNT: u32 = 0x7FFF_FFFFu32
+
+/// One deferred in-world item drop queued after `WorldWrite.drop_item` returned `ENTITY_NULL`.
+@derive(Copy, Eq)
+pub struct PendingDrop {
+    /// Target dimension ID.
+    pub dim: i32
+    /// Target block X coordinate (dropped at `x + 0.5`).
+    pub x: i32
+    /// Target block Y coordinate (dropped at `y + 0.5`).
+    pub y: i32
+    /// Target block Z coordinate (dropped at `z + 0.5`).
+    pub z: i32
+    /// Canonical 64-bit `xxh64` item registry hash.
+    pub item_hash: u64
+    /// Optional Blood-range `MCP1` component ID stored in `LiveState.meta` (`0` when plain).
+    pub meta_id: u32
+    /// Remaining item count to drop (`1..=PENDING_DROP_MAX_AMOUNT`).
+    pub amount: u32
+}
+
 /// Maximum accepted C2S packet byte length.
 pub const NET_C2S_MAX_BYTES: u64 = 256u64
 /// Maximum accepted S2C packet byte length (fits comfortably inside Marrow's 64 KiB packet frame).
@@ -592,6 +622,90 @@ pub fn decode_meta_save(raw: [u8]) -> Option<component.ComponentInternTable> {
         return .None
     }
     .Some(move tbl)
+}
+
+/// Encodes deferred item drops into a checksummed `FWPD` v1 blob.
+pub fn encode_pending_drops(drops: [PendingDrop]) -> Vec<u8> {
+    let kept: Vec<PendingDrop> = Vec.with_capacity<PendingDrop>(
+        if drops.len() > SAVE_DROPS_MAX_ENTRIES { SAVE_DROPS_MAX_ENTRIES } else { drops.len() },
+    )
+    let i: u64 = 0u64
+    while i < drops.len() && kept.len() < SAVE_DROPS_MAX_ENTRIES {
+        let d: PendingDrop = drops[i]
+        let mid_ok: bool = d.meta_id == 0u32
+            || (d.meta_id >= component.BLOOD_META_ID_MIN && d.meta_id <= component.BLOOD_META_ID_MAX)
+        if d.item_hash != 0u64 && d.amount >= 1u32 && d.amount <= PENDING_DROP_MAX_AMOUNT && mid_ok {
+            kept.push(d)
+        }
+        i += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64 + kept.len() * 32u64)
+    b.push_u32_le(SAVE_DROPS_MAGIC)
+    b.push_u16_le(SAVE_DROPS_VERSION)
+    b.push_u16_le(0u16)
+    b.push_u32_le(kept.len().to_u32())
+    let k: u64 = 0u64
+    while k < kept.len() {
+        let d: PendingDrop = kept[k]
+        push_i32_le(mut b, d.dim)
+        push_i32_le(mut b, d.x)
+        push_i32_le(mut b, d.y)
+        push_i32_le(mut b, d.z)
+        b.push_u64_le(d.item_hash)
+        b.push_u32_le(d.meta_id)
+        b.push_u32_le(d.amount)
+        k += 1u64
+    }
+    let digest: u64 = std.hash.xxh64(b.view_of(), 0u64)
+    b.push_u64_le(digest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and validates a checksummed `FWPD` v1 pending-drops blob.
+pub fn decode_pending_drops(raw: [u8]) -> Option<Vec<PendingDrop>> {
+    if raw.len() < 20u64 || raw.len() > SAVE_DROPS_MAX_BYTES {
+        return .None
+    }
+    let body_len: u64 = raw.len() - 8u64
+    let want: u64 = wire.get_u64_le(raw, body_len)
+    let body: [u8] = raw[0u64..body_len]
+    if std.hash.xxh64(body, 0u64) != want {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(magic) = read_u32(body, mut pos) else { return .None }
+    let .Some(ver) = read_u16(body, mut pos) else { return .None }
+    let .Some(flags) = read_u16(body, mut pos) else { return .None }
+    if magic != SAVE_DROPS_MAGIC || ver != SAVE_DROPS_VERSION || flags != 0u16 {
+        return .None
+    }
+    let .Some(cnt32) = read_u32(body, mut pos) else { return .None }
+    let cnt: u64 = cnt32.to_u64()
+    if cnt > SAVE_DROPS_MAX_ENTRIES || (body.len() - pos) / 32u64 < cnt {
+        return .None
+    }
+    let out: Vec<PendingDrop> = Vec.with_capacity<PendingDrop>(cnt)
+    let i: u64 = 0u64
+    while i < cnt {
+        let .Some(dim) = read_i32(body, mut pos) else { return .None }
+        let .Some(x) = read_i32(body, mut pos) else { return .None }
+        let .Some(y) = read_i32(body, mut pos) else { return .None }
+        let .Some(z) = read_i32(body, mut pos) else { return .None }
+        let .Some(item_hash) = read_u64(body, mut pos) else { return .None }
+        let .Some(meta_id) = read_u32(body, mut pos) else { return .None }
+        let .Some(amount) = read_u32(body, mut pos) else { return .None }
+        let mid_ok: bool = meta_id == 0u32
+            || (meta_id >= component.BLOOD_META_ID_MIN && meta_id <= component.BLOOD_META_ID_MAX)
+        if item_hash == 0u64 || amount == 0u32 || amount > PENDING_DROP_MAX_AMOUNT || !mid_ok {
+            return .None
+        }
+        out.push(PendingDrop { dim, x, y, z, item_hash, meta_id, amount })
+        i += 1u64
+    }
+    if pos != body.len() {
+        return .None
+    }
+    .Some(move out)
 }
 
 // ---------------------------------------------------------------------------
