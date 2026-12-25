@@ -3,10 +3,14 @@ namespace fwaystones
 // Declarative `MCNT` content registration harvested by `marrow fuse --compile`
 // via `register_content(mut pack: content.ContentPackBuilder)`.
 //
-// Registers all 9 waystone block variants, exact `MSH2` lower (3-box) and upper
-// (11-box) voxel shape definitions, `TBL_STATE_PROP` / `MBSP` custom state
-// properties (`half`, `mossy`, `generated`), all 9 block items, all 7 standalone
-// items, and the `fwaystones:waystones` creative tab linked strictly by `id_hash`.
+// Registers all 9 waystone block variants (2-block-tall `BLK_DOUBLE_TALL` +
+// `STATE_DOUBLE_HALF`, waterloggable `SimpleWaterloggedBlock`, `BlockSound.Stone`,
+// `MapColor.STONE`), `TBL_STATE_PROP` / `MBSP` custom boolean properties
+// (`mossy`, `generated`), exact `MSH2` lower (3-box) and upper (11-box) voxel
+// shapes across all 64 `(facing, active, half, mossy, generated)` keys (`0..=127`,
+// within `MSH2_MAX_STATE_KEY = 4095`), all 9 block items, all 7 standalone items
+// (with `MITX` `desc_key` on `waystone_scroll`), and the `fwaystones:waystones`
+// creative tab linked strictly by `id_hash`.
 
 /// Default waystone block hardness matching upstream `FWConfigModel.waystone_block_hardness`.
 pub const DEFAULT_WAYSTONE_HARDNESS: f32 = 4.0f32
@@ -14,7 +18,7 @@ pub const DEFAULT_WAYSTONE_HARDNESS: f32 = 4.0f32
 /// Waystone blast resistance matching upstream `BlockRegistry` (`3600000`).
 pub const WAYSTONE_BLAST_RESISTANCE: f32 = 3_600_000.0f32
 
-/// Map color approximating vanilla `MapColor.STONE` (`#707070`).
+/// Map color matching vanilla `MapColor.STONE` (`#707070`, opaque `0xRRGGBBFF`).
 pub const WAYSTONE_MAP_COLOR: u32 = 0x7070_70FFu32
 
 /// Returns the exact 3-box lower-half `VoxelShape` (`VOXEL_SHAPE_BOTTOM` in upstream `WaystoneBlock`).
@@ -56,15 +60,31 @@ pub fn waystone_bounds_box() -> content.BlockShapeBox {
     }
 }
 
+/// Computes the exact `MarrowBlock.stateKeyFor` `MSH2` key for a waystone blockstate:
+/// `facing(0..2) | active(3) | half(4) | mossy(5) | generated(6)` (`waterlogged` excluded).
+@budget(max_heap_allocs: 0)
+pub fn waystone_msh2_state_key(facing: Facing, active: bool, upper: bool, mossy: bool, generated: bool) -> u16 {
+    let dir: u16 = facing_to_mc_dir(facing).to_u16()
+    dir
+        | (if active { 1u16 << 3u16 } else { 0u16 })
+        | (if upper { 1u16 << 4u16 } else { 0u16 })
+        | (if mossy { 1u16 << 5u16 } else { 0u16 })
+        | (if generated { 1u16 << 6u16 } else { 0u16 })
+}
+
 priv fn fwd_block_def(ordinal: u32) -> content.BlockDef {
     // Non-tickless so `Mc264Adapter.buildBlockProperties` sets `PushReaction.IMMOVEABLE`,
     // matching upstream `BaseEntityBlock` (pistons cannot push block-entity waystones).
+    // `BLK_DOUBLE_TALL` + `STATE_DOUBLE_HALF` enforce the 2-block-tall headroom veto in
+    // `MarrowBlock.getStateForPlacement` before placement or item consumption.
     let flags: u32 = content.BLK_REQUIRES_TOOL
         | content.BLK_WATERLOGGABLE
         | content.BLK_SUB_BOX_SHAPE
+        | content.BLK_DOUBLE_TALL
     let state_bits: u16 = content.STATE_FACING
         | content.STATE_WATERLOGGED
         | content.STATE_ACTIVE
+        | content.STATE_DOUBLE_HALF
     content.BlockDef {
         id_hash: 0u64
         name_off: 0u32
@@ -152,25 +172,8 @@ priv fn fwd_set_shape_all_channels(
 
 /// Registers all `fwaystones` blocks, state properties, shapes, items, and creative tab into `pack`.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
-    // Declare the 3 custom blockstate properties beyond built-in `STATE_FACING`,
-    // `STATE_WATERLOGGED`, and `STATE_ACTIVE` (wired on host once FW-GAP-02 lands).
-    pack.add_state_prop(
-        FW_NS,
-        "half",
-        "lower,upper",
-        content.StatePropSpec {
-            id_hash: 0u64
-            name_off: 0u32
-            name_len: 0u32
-            values_off: 0u32
-            values_len: 0u32
-            kind: content.PROP_ENUM
-            bit_width: 1u8
-            value_count: 2u16
-            min_val: 0i16
-            default_val: 0u16
-        },
-    )
+    // Custom boolean blockstate properties beyond built-in `STATE_FACING`,
+    // `STATE_WATERLOGGED`, `STATE_ACTIVE`, and `STATE_DOUBLE_HALF` (`half=lower|upper`).
     pack.add_state_prop(
         FW_NS,
         "mossy",
@@ -205,8 +208,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
             default_val: 0u16
         },
     )
-    let prop_hashes: [u64; 3] = [
-        content.id_hash(FW_NS, "half"),
+    let prop_hashes: [u64; 2] = [
         content.id_hash(FW_NS, "mossy"),
         content.id_hash(FW_NS, "generated"),
     ]
@@ -215,42 +217,54 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     let top_boxes: [content.QuarterBox; 11] = waystone_top_boxes()
     let bounds: content.BlockShapeBox = waystone_bounds_box()
     let vars: [WaystoneVariant; 9] = all_variants()
+    let facings: [Facing; 4] = [.North, .South, .West, .East]
 
     let i: u64 = 0u64
     while i < 9u64 {
         let path: str = variant_path(vars[i])
         let ord: u32 = (i + 1u64).to_u32()
         pack.add_block_with_shape(FW_NS, path, fwd_block_def(ord), bounds)
+        let _: bool = pack.set_block_sound(FW_NS, path, .Stone)
         let _: bool = pack.set_block_state_props(FW_NS, path, prop_hashes)
-        // Default shape is the exact 3-box lower half.
         fwd_set_shape_all_channels(mut pack, path, content.MSH2_STATE_DEFAULT, bot_boxes)
-        // Also populate `facing(3) | active(1) | half(1)` keys (0..=31, within `MSH2_MAX_STATE_KEY = 63`)
-        // for `half=lower` (bit 4 = 0) and `half=upper` (bit 4 = 1). Full `mossy`/`generated`
-        // state-key expansion waits on FW-GAP-02 raising `MSH2_MAX_STATE_KEY` or skipping non-shape props.
-        let dir: u16 = 2u16
-        while dir <= 5u16 {
-            let act: u16 = 0u16
-            while act <= 1u16 {
-                let low_key: u16 = dir | (act << 3u16)
-                let hi_key: u16 = low_key | (1u16 << 4u16)
-                fwd_set_shape_all_channels(mut pack, path, low_key, bot_boxes)
-                fwd_set_shape_all_channels(mut pack, path, hi_key, top_boxes)
-                act += 1u16
+        // Populate all 64 `(facing, active, half, mossy, generated)` keys (`0..=127`).
+        let fi: u64 = 0u64
+        while fi < 4u64 {
+            let bits: u16 = 0u16
+            while bits < 16u16 {
+                let active: bool = (bits & 1u16) != 0u16
+                let upper: bool = (bits & 2u16) != 0u16
+                let mossy: bool = (bits & 4u16) != 0u16
+                let gen: bool = (bits & 8u16) != 0u16
+                let sk: u16 = waystone_msh2_state_key(facings[fi], active, upper, mossy, gen)
+                if upper {
+                    fwd_set_shape_all_channels(mut pack, path, sk, top_boxes)
+                } else {
+                    fwd_set_shape_all_channels(mut pack, path, sk, bot_boxes)
+                }
+                bits += 1u16
             }
-            dir += 1u16
+            fi += 1u64
         }
         pack.add_item_in_tab(FW_NS, path, fwd_block_item_def(ord), FW_NS, CREATIVE_TAB_PATH)
         i += 1u64
     }
 
-    // 7 standalone items with exact upstream stack limits and `fireResistant()` flags.
-    pack.add_item_in_tab(FW_NS, "pocket_wormhole", fwd_item_def(1u16, content.ITEM_FIREPROOF, 10u32), FW_NS, CREATIVE_TAB_PATH)
-    pack.add_item_in_tab(FW_NS, "abyss_watcher", fwd_item_def(4u16, content.ITEM_FIREPROOF, 11u32), FW_NS, CREATIVE_TAB_PATH)
-    pack.add_item_in_tab(FW_NS, "waystone_scroll", fwd_item_def(1u16, 0u32, 12u32), FW_NS, CREATIVE_TAB_PATH)
-    pack.add_item_in_tab(FW_NS, "local_void", fwd_item_def(1u16, 0u32, 13u32), FW_NS, CREATIVE_TAB_PATH)
+    // 7 standalone items with exact upstream stack limits, `fireResistant()`, and client consume flags.
+    let fp_use: u32 = content.ITEM_FIREPROOF | content.ITEM_CONSUME_USE_CLIENT
+    pack.add_item_in_tab(FW_NS, "pocket_wormhole", fwd_item_def(1u16, fp_use, 10u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "abyss_watcher", fwd_item_def(4u16, fp_use, 11u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "waystone_scroll", fwd_item_def(1u16, content.ITEM_CONSUME_USE_CLIENT, 12u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "local_void", fwd_item_def(1u16, content.ITEM_CONSUME_USE_CLIENT, 13u32), FW_NS, CREATIVE_TAB_PATH)
     pack.add_item_in_tab(FW_NS, "void_totem", fwd_item_def(1u16, 0u32, 14u32), FW_NS, CREATIVE_TAB_PATH)
-    pack.add_item_in_tab(FW_NS, "scroll_of_infinite_knowledge", fwd_item_def(1u16, content.ITEM_FIREPROOF, 15u32), FW_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(FW_NS, "scroll_of_infinite_knowledge", fwd_item_def(1u16, fp_use, 15u32), FW_NS, CREATIVE_TAB_PATH)
     pack.add_item_in_tab(FW_NS, "waystone_debugger", fwd_item_def(1u16, content.ITEM_FIREPROOF, 16u32), FW_NS, CREATIVE_TAB_PATH)
+
+    // Upstream `ItemRegistry` sets `overrideDescription("item.fwaystones.empty_scroll")` on `waystone_scroll`;
+    // `on_item_tooltip` (`TOOLTIP_KIND_NAME`) switches to `item.fwaystones.waystone_scroll` when populated.
+    let scroll_ex: content.ItemExtras = content.item_extras_empty()
+    scroll_ex.desc_key = "item.fwaystones.empty_scroll"
+    let _: bool = pack.set_item_extras(FW_NS, "waystone_scroll", scroll_ex)
 
     // Creative tab linked to `fwaystones:waystone` by `id_hash` (safe in multi-mod packs).
     pack.add_creative_tab_with_icon(

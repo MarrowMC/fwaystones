@@ -127,9 +127,9 @@ pub enum S2cPacket {
     SyncPlayer { pub data: PlayerWaystoneData }
     /// Instructs the client to display `kind` (for `waystone_id` when `kind == .Waystone`).
     OpenScreen { pub kind: ScreenKind, pub waystone_id: WaystoneId, pub can_edit: bool, pub can_toggle_global: bool }
-    /// Triggers client Void Totem revive feedback.
-    VoidRevive
-    /// Short status notice for the local player (overlay flag preserved for `FW-GAP-06`).
+    /// Triggers client Void Totem revive animation, tracking particles, and feedback.
+    VoidRevive { pub meta_id: u32 }
+    /// Short status notice shown in the open GUI footer alongside vanilla actionbar messages.
     Notify { pub overlay: bool, pub text: str }
     /// Server-authoritative cost & display config sync (`@Sync(OVERRIDE_CLIENT)`).
     SyncConfig {
@@ -598,26 +598,23 @@ pub fn decode_meta_save(raw: [u8]) -> Option<component.ComponentInternTable> {
 // `MCP1` item component patch builders & readers
 // ---------------------------------------------------------------------------
 
-/// Builds a canonical `MCP1` patch binding a `local_void` or `void_totem` to `id` (with snapshot lore).
-pub fn build_bound_waystone_patch(id: WaystoneId, display_name: str, is_totem: bool) -> component.ComponentPatch {
+/// Builds a canonical `MCP1` overlay patch removing a single component key (for lossless `component_merge` unbind).
+pub fn build_remove_key_patch(key_id: str) -> component.ComponentPatch {
     let p: component.ComponentPatch = component.ComponentPatch.new()
-    component.ComponentPatch.set_key(mut p, COMP_KEY_BOUND_WAYSTONE, id.bytes)
-    let line: str = if is_totem {
-        "§6Respawn point: §e${display_name}"
-    } else {
-        "§6Bound to: §e${display_name}"
-    }
-    let lines: [str; 1] = [line]
-    let lore: Vec<u8> = component.encode_lore_payload(lines)
-    component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
+    component.ComponentPatch.remove_key(mut p, key_id)
     p
 }
 
-/// Reads the bound `WaystoneId` from a `ComponentPatch`, if present and valid (32 bytes, non-zero).
-pub fn read_bound_waystone_patch(p: component.ComponentPatch) -> Option<WaystoneId> {
-    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_BOUND_WAYSTONE) else {
-        return .None
-    }
+/// Builds a canonical `MCP1` overlay patch binding a `local_void` or `void_totem` to `id`.
+/// Live tooltips are rendered dynamically via `HOOK_ITEM_TOOLTIP` so renames update immediately.
+pub fn build_bound_waystone_patch(id: WaystoneId) -> component.ComponentPatch {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, COMP_KEY_BOUND_WAYSTONE, id.bytes)
+    p
+}
+
+/// Decodes a raw 32-byte `COMP_KEY_BOUND_WAYSTONE` payload returned by `WorldRead.component_read`.
+pub fn decode_bound_waystone_bytes(raw: [u8]) -> Option<WaystoneId> {
     if raw.len() != 32u64 {
         return .None
     }
@@ -626,7 +623,15 @@ pub fn read_bound_waystone_patch(p: component.ComponentPatch) -> Option<Waystone
     if waystone_id_is_zero(id) { .None } else { .Some(id) }
 }
 
-/// Builds a canonical `MCP1` patch storing deduplicated `ids` on a `waystone_scroll`.
+/// Reads the bound `WaystoneId` from a `ComponentPatch`, if present and valid (32 bytes, non-zero).
+pub fn read_bound_waystone_patch(p: component.ComponentPatch) -> Option<WaystoneId> {
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_BOUND_WAYSTONE) else {
+        return .None
+    }
+    decode_bound_waystone_bytes(raw)
+}
+
+/// Builds a canonical `MCP1` overlay patch storing deduplicated `ids` on a `waystone_scroll`.
 pub fn build_scroll_patch(ids: [WaystoneId]) -> component.ComponentPatch {
     let p: component.ComponentPatch = component.ComponentPatch.new()
     let n: u64 = if ids.len() > MAX_SCROLL_WAYSTONES { MAX_SCROLL_WAYSTONES } else { ids.len() }
@@ -638,18 +643,11 @@ pub fn build_scroll_patch(ids: [WaystoneId]) -> component.ComponentPatch {
         i += 1u64
     }
     component.ComponentPatch.set_key(mut p, COMP_KEY_WAYSTONES, b.view_of())
-    let line: str = "§6Stored waystones: §e${n}"
-    let lines: [str; 1] = [line]
-    let lore: Vec<u8> = component.encode_lore_payload(lines)
-    component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
     p
 }
 
-/// Reads the list of `WaystoneId`s stored in a `waystone_scroll` `ComponentPatch`.
-pub fn read_scroll_patch(p: component.ComponentPatch) -> Option<Vec<WaystoneId>> {
-    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_WAYSTONES) else {
-        return .None
-    }
+/// Decodes a raw `COMP_KEY_WAYSTONES` payload returned by `WorldRead.component_read`.
+pub fn decode_scroll_bytes(raw: [u8]) -> Option<Vec<WaystoneId>> {
     let pos: u64 = 0u64
     let .Some(n32) = read_u32(raw, mut pos) else { return .None }
     let n: u64 = n32.to_u64()
@@ -668,7 +666,15 @@ pub fn read_scroll_patch(p: component.ComponentPatch) -> Option<Vec<WaystoneId>>
     .Some(move out)
 }
 
-/// Builds a canonical `MCP1` patch storing a sneak-broken waystone's data and tooltip lore.
+/// Reads the list of `WaystoneId`s stored in a `waystone_scroll` `ComponentPatch`.
+pub fn read_scroll_patch(p: component.ComponentPatch) -> Option<Vec<WaystoneId>> {
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_WAYSTONES) else {
+        return .None
+    }
+    decode_scroll_bytes(raw)
+}
+
+/// Builds a canonical `MCP1` patch storing a sneak-broken waystone's data.
 pub fn build_waystone_item_patch(w: WaystoneRecord) -> component.ComponentPatch {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
     b.push_byte(1u8)
@@ -688,11 +694,6 @@ pub fn build_waystone_item_patch(w: WaystoneRecord) -> component.ComponentPatch 
     }
     let p: component.ComponentPatch = component.ComponentPatch.new()
     component.ComponentPatch.set_key(mut p, COMP_KEY_WAYSTONE_DATA, b.view_of())
-    let l1: str = "§6[§eStored name§6] §3${w.name}"
-    let l2: str = if w.is_global { "§6[§eGlobal§6] §3ON" } else { "§6[§eGlobal§6] §3OFF" }
-    let lines: [str; 2] = [l1, l2]
-    let lore: Vec<u8> = component.encode_lore_payload(lines)
-    component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
     p
 }
 
@@ -701,6 +702,11 @@ pub fn read_waystone_item_patch(p: component.ComponentPatch) -> Option<StoredWay
     let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_KEY_WAYSTONE_DATA) else {
         return .None
     }
+    decode_waystone_item_bytes(raw)
+}
+
+/// Decodes a raw `COMP_KEY_WAYSTONE_DATA` payload returned by `WorldRead.component_read`.
+pub fn decode_waystone_item_bytes(raw: [u8]) -> Option<StoredWaystoneItemData> {
     let pos: u64 = 0u64
     let .Some(ver) = read_u8(raw, mut pos) else { return .None }
     if ver != 1u8 { return .None }
@@ -874,8 +880,9 @@ pub fn encode_s2c(pkt: S2cPacket) -> Option<Vec<u8>> {
             b.push_byte(fl)
             b.push_bytes(waystone_id.bytes)
         },
-        .VoidRevive => {
+        .VoidRevive { meta_id } => {
             b.push_byte(S2C_OP_VOID_REVIVE)
+            b.push_u32_le(meta_id)
         },
         .Notify { overlay, text } => {
             b.push_byte(S2C_OP_NOTIFY)
@@ -948,8 +955,9 @@ pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
         })
     }
     if op == S2C_OP_VOID_REVIVE {
+        let .Some(mid) = read_u32(raw, mut pos) else { return .None }
         if pos != raw.len() { return .None }
-        return .Some(.VoidRevive)
+        return .Some(.VoidRevive { meta_id: mid })
     }
     if op == S2C_OP_NOTIFY {
         let .Some(ov) = read_u8(raw, mut pos) else { return .None }

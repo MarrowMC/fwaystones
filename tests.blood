@@ -37,7 +37,7 @@ test "content_pack_registers_exact_counts_props_shapes_and_tab" {
     assert content.count_of(raw.view_of(), content.TBL_BLOCK) == 9u32
     assert content.count_of(raw.view_of(), content.TBL_ITEM) == 16u32
     assert content.count_of(raw.view_of(), content.TBL_CREATIVE_TAB) == 1u32
-    assert content.count_of(raw.view_of(), content.TBL_STATE_PROP) == 3u32
+    assert content.count_of(raw.view_of(), content.TBL_STATE_PROP) == 2u32
 
     // Verify all 9 waystone blocks have exact hardness, blast resistance, flags, state_bits, and 3 MBSP props.
     let vars: [WaystoneVariant; 9] = all_variants()
@@ -53,17 +53,19 @@ test "content_pack_registers_exact_counts_props_shapes_and_tab" {
         assert (bd.flags & content.BLK_REQUIRES_TOOL) != 0u32
         assert (bd.flags & content.BLK_WATERLOGGABLE) != 0u32
         assert (bd.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+        assert (bd.flags & content.BLK_DOUBLE_TALL) != 0u32
         assert (bd.flags & content.BLK_TICKLESS) == 0u32
         assert (bd.state_bits & content.STATE_FACING) != 0u16
         assert (bd.state_bits & content.STATE_WATERLOGGED) != 0u16
         assert (bd.state_bits & content.STATE_ACTIVE) != 0u16
+        assert (bd.state_bits & content.STATE_DOUBLE_HALF) != 0u16
         assert bd.min_tool_tier == 2u8
         assert bd.tool_kind_mask == content.TOOL_PICKAXE
         let .Some(span) = content.find_block_state_props(raw.view_of(), h) else {
             assert false
             return
         }
-        assert span.prop_count == 3u8
+        assert span.prop_count == 2u8
         // Matching block item exists with stack 64 and assigned to tab 0.
         let .Some(it) = content.find_item(raw.view_of(), h) else {
             assert false
@@ -117,6 +119,11 @@ test "content_pack_registers_exact_counts_props_shapes_and_tab" {
         ti += 1u64
     }
     assert content.mcnt_msh2_slice(raw.view_of()).len() > 0u64
+    // Verify MSH2 state keys span up to 7 bits (<= MSH2_MAX_STATE_KEY = 4095) and MITX desc_key on waystone_scroll.
+    let hi_sk: u16 = waystone_msh2_state_key(.East, true, true, true, true)
+    assert hi_sk > 63u16 && hi_sk <= content.MSH2_MAX_STATE_KEY
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    assert content.ContentPackView.item_extras_count(view) == 1u32
 }
 
 test "sha256_nist_vectors_and_waystone_hash_determinism" {
@@ -343,7 +350,7 @@ test "codecs_roundtrip_and_reject_truncation_corruption_and_spoofs" {
 
     // MCP1 component patches + FWMT meta save roundtrip.
     let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
-    let bp: component.ComponentPatch = build_bound_waystone_patch(wid, "Citadel", false)
+    let bp: component.ComponentPatch = build_bound_waystone_patch(wid)
     let .Some(mid1) = component.ComponentInternTable.intern_patch(mut tbl, bp) else { assert false; return }
     let ids: [WaystoneId; 1] = [wid]
     let sp: component.ComponentPatch = build_scroll_patch(ids)
@@ -392,6 +399,8 @@ test "codecs_roundtrip_and_reject_truncation_corruption_and_spoofs" {
         global_perm: .Op
     }) else { assert false; return }
     assert decode_s2c(s2c_raw.view_of()) is .Some(.SyncConfig { .. })
+    let .Some(vr_raw) = encode_s2c(.VoidRevive { meta_id: 42u32 }) else { assert false; return }
+    assert decode_s2c(vr_raw.view_of()) == .Some(.VoidRevive { meta_id: 42u32 })
 }
 
 test "commands_parser_and_debugger_format" {

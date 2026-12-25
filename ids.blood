@@ -109,8 +109,29 @@ pub const EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
 /// `EventContext` flag bit: block break is already committed (for example `/setblock air`).
 pub const EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
 
-/// `EventContext` flag bit: reserved for `FW-GAP-03` (`Player.hasCorrectToolForDrops`).
-pub const EV_FLAG_CAN_HARVEST_PENDING: u32 = 1u32 << 6u32
+/// `EventContext` flag bit: `ev.meta_id` holds an interned item-stack component ID (not fallback 12-bit `stateMeta`).
+pub const EV_FLAG_ITEM_META: u32 = 1u32 << 4u32
+
+/// Bit shift of the 12-bit `MarrowBlock.stateKeyFor` value packed into block-event `EventContext.flags`.
+pub const EV_STATE_META_SHIFT: u32 = 8u32
+
+/// Mask for the 12-bit `MarrowBlock.stateKeyFor` value in block-event `EventContext.flags`.
+pub const EV_STATE_META_MASK: u32 = 0x0FFFu32
+
+/// Jigsaw piece-cap group identifier shared across all injected village waystone templates.
+pub const JIGSAW_GROUP_ID: str = "fwaystones:village_waystone"
+
+/// Vanilla particle ID: portal (ambient waystone + teleport burst).
+pub const PART_PORTAL: str = "minecraft:portal"
+/// Vanilla particle ID: enchant (ambient waystone + activation burst).
+pub const PART_ENCHANT: str = "minecraft:enchant"
+/// Vanilla particle ID: totem of undying (Void Totem revive burst).
+pub const PART_TOTEM: str = "minecraft:totem_of_undying"
+
+/// Vanilla item ID: water bucket (allowed to pass through to `SimpleWaterloggedBlock`).
+pub const ITEM_WATER_BUCKET: str = "minecraft:water_bucket"
+/// Vanilla item ID: empty bucket (allowed to pass through to `SimpleWaterloggedBlock`).
+pub const ITEM_BUCKET: str = "minecraft:bucket"
 
 /// The 9 registered waystone block variants.
 @derive(Copy, Eq)
@@ -380,6 +401,38 @@ pub fn facing_to_mc_dir(f: Facing) -> u8 {
     }
 }
 
+/// Decoded `MarrowBlock.stateKeyFor` fields for a waystone blockstate.
+@derive(Copy, Eq)
+pub struct DecodedWaystoneMeta {
+    /// Horizontal facing direction.
+    pub facing: Facing
+    /// Whether `active=true`.
+    pub active: bool
+    /// Whether `half=upper`.
+    pub upper: bool
+    /// Whether `mossy=true`.
+    pub mossy: bool
+    /// Whether `generated=true`.
+    pub generated: bool
+}
+
+/// Decodes a 12-bit `MarrowBlock.stateKeyFor` key (`facing(0..2) | active(3) | half(4) | mossy(5) | generated(6)`).
+@budget(max_heap_allocs: 0)
+pub fn decode_waystone_state_meta(sk: u32) -> Option<DecodedWaystoneMeta> {
+    let dir: u8 = (sk & 7u32).to_u8()
+    if dir < 2u8 || dir > 5u8 {
+        return .None
+    }
+    let facing: Facing = facing_from_mc_dir(dir)
+    .Some(DecodedWaystoneMeta {
+        facing
+        active: (sk & (1u32 << 3u32)) != 0u32
+        upper: (sk & (1u32 << 4u32)) != 0u32
+        mossy: (sk & (1u32 << 5u32)) != 0u32
+        generated: (sk & (1u32 << 6u32)) != 0u32
+    })
+}
+
 /// Computes the opposite horizontal facing of a player's yaw in degrees (matches `getHorizontalDirection().getOpposite()`).
 @budget(max_heap_allocs: 0)
 pub fn facing_opposite_from_yaw(yaw: f32) -> Facing {
@@ -428,25 +481,6 @@ pub fn format_waystone_state_name(
     b.push_str(if upper { "upper" } else { "lower" })
     b.push_str(",mossy=")
     b.push_str(if mossy { "true" } else { "false" })
-    b.push_str(",waterlogged=")
-    b.push_str(if waterlogged { "true" } else { "false" })
-    b.push_byte(']')
-    b.to_str() ?? ""
-}
-
-/// Formats the 3-property built-in waystone blockstate string (`active`, `facing`, `waterlogged`).
-pub fn format_waystone_base_state_name(
-    v: WaystoneVariant,
-    facing: Facing,
-    active: bool,
-    waterlogged: bool,
-) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
-    b.push_str(variant_full_id(v))
-    b.push_str("[active=")
-    b.push_str(if active { "true" } else { "false" })
-    b.push_str(",facing=")
-    b.push_str(facing_name(facing))
     b.push_str(",waterlogged=")
     b.push_str(if waterlogged { "true" } else { "false" })
     b.push_byte(']')

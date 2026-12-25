@@ -34,7 +34,7 @@ pub enum TeleportDeny {
     InvalidCost
     /// No safe 2-block-tall non-lava landing spot exists around the destination waystone.
     UnsafeLanding
-    /// Host failed to apply the cost deduction (fail-closed; for example `FW-GAP-01` or `FW-GAP-04`).
+    /// Host failed to apply the cost deduction (fail-closed; for example full command ring or cancelled damage).
     CostDeductionUnavailable
     /// Host rejected the teleport command.
     TeleportFailed
@@ -55,7 +55,7 @@ pub struct PlayerEconomySnapshot {
     pub food: u32
     /// Current food saturation.
     pub saturation: f32
-    /// Current food exhaustion (`0.0` until `FW-GAP-04` exposes it).
+    /// Current food exhaustion (`FoodData.exhaustionLevel` via `WorldRead.player_exhaustion`).
     pub exhaustion: f32
     /// Current XP level.
     pub xp_level: i32
@@ -194,8 +194,7 @@ pub fn total_xp_points(level: i32, progress: f32) -> i64 {
     base + frac
 }
 
-/// Computes the exact XP-point delta needed to drop from `(level, progress)` to `(level - levels, progress)`
-/// (used only while `WorldWrite.player_add_xp_levels` is pending `FW-GAP-01`).
+/// Computes the exact XP-point delta between `(level, progress)` and `(level - levels, progress)`.
 @budget(max_heap_allocs: 0)
 pub fn xp_points_for_level_deduction(level: i32, progress: f32, levels: i32) -> Option<i32> {
     if levels <= 0i32 {

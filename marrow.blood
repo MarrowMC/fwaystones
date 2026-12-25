@@ -5,8 +5,27 @@ Mod {
     name: "Wraith Waystones (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.6"
+    sdk: "^0.3.7"
     mc: ["26.4.1"]
+    license: "MIT"
+    description: "Adds two-block-tall waystones and teleportation items to travel between discovered locations and dimensions. Unofficial Marrow port of LordDeatHunter/FabricWaystones (v3.3.6)."
+    icon: "assets/fwaystones/fabric_waystones_icon.png"
+    homepage: "https://github.com/MarrowMC/fwaystones"
+    issues: "https://github.com/MarrowMC/fwaystones/issues"
+    repo: "https://github.com/MarrowMC/fwaystones"
+    authors: ["MarrowMC", "LordDeatHunter"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/fwaystones" },
+        Credit { name: "LordDeatHunter (upstream)", role: "Author", homepage: "https://github.com/LordDeatHunter/FabricWaystones" },
+        Credit { name: "Upstream FabricWaystones contributors (see THIRD_PARTY_NOTICES.md)", role: "Contributor", homepage: "https://github.com/LordDeatHunter/FabricWaystones" }
+    ]
+    links: [
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/fwaystones" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/fabric-waystones" }
+    ]
+    has_config_screen: false
+    update_checker: true
+    namespaces: ["fwaystones"]
     caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [
         .Init,
@@ -29,6 +48,29 @@ Mod {
         .ItemAction,
         .ConfigReload,
         .CommandExec,
+        .ItemTooltip,
+        .LivingDeath,
+        .EntityInteract,
+    ]
+    commands: [
+        Command {
+            name: "fwaystones"
+            side: .Server
+            perm_level: 0
+            executable: false
+            children: [
+                Literal { name: "delete", perm_level: 1, executable: true },
+                Literal {
+                    name: "forget_all"
+                    perm_level: 0
+                    executable: true
+                    children: [
+                        Arg { name: "player", kind: .Player, perm_level: 1, executable: true }
+                    ]
+                },
+                Literal { name: "reload", perm_level: 2, executable: true },
+            ]
+        }
     ]
     deps: []
 }
