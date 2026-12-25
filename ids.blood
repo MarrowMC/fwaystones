@@ -43,6 +43,9 @@ pub const SAVE_KEY_WORLD: u64 = 0x4657_5753_5F57_3031u64
 /// Persistent world save blob key for the interned `MCP1` component table.
 pub const SAVE_KEY_META: u64 = 0x4657_5753_5F4D_3031u64
 
+/// Persistent world save blob key for deferred item drops awaiting retry.
+pub const SAVE_KEY_PENDING_DROPS: u64 = 0x4657_5753_5F44_3031u64
+
 /// `MCP1` component key storing a bound 32-byte waystone hash (`local_void`, `void_totem`).
 pub const COMP_KEY_BOUND_WAYSTONE: str = "fwaystones:bound_waystone"
 

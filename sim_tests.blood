@@ -1205,3 +1205,163 @@ test "sim_non_player_place_state_meta_no_cascade_and_item_meta_guard" {
     }
     marrow.sim_close(move sim)
 }
+
+test "pending_drops_codec_roundtrip_and_corruption" {
+    let empty: [PendingDrop; 0] = []
+    let eb: Vec<u8> = encode_pending_drops(empty)
+    assert eb.len() == 20u64
+    let .Some(ed) = decode_pending_drops(eb.view_of()) else { assert false; return }
+    assert ed.is_empty()
+
+    let items: [PendingDrop; 2] = [
+        PendingDrop { dim: -1i32, x: 10i32, y: 65i32, z: -20i32, item_hash: variant_hash(.Stone), meta_id: 0u32, amount: 1u32 },
+        PendingDrop { dim: 0i32, x: 0i32, y: 64i32, z: 2i32, item_hash: variant_hash(.Desert), meta_id: component.BLOOD_META_ID_MIN, amount: 70u32 },
+    ]
+    let raw: Vec<u8> = encode_pending_drops(items)
+    let .Some(dec) = decode_pending_drops(raw.view_of()) else { assert false; return }
+    assert dec.len() == 2u64 && dec[0u64] == items[0u64] && dec[1u64] == items[1u64]
+
+    // Truncated, trailing byte, and bit-flipped payloads all fail closed.
+    assert decode_pending_drops(raw.view_of()[0u64..raw.len() - 1u64]).is_none()
+    let extra: Vec<u8> = raw.clone()
+    extra.push(0u8)
+    assert decode_pending_drops(extra.view_of()).is_none()
+    let flipped: Vec<u8> = raw.clone()
+    flipped[12u64] = flipped[12u64] ^ 1u8
+    assert decode_pending_drops(flipped.view_of()).is_none()
+
+    // Bad version with recomputed digest fails closed.
+    let bad_ver: Vec<u8> = raw.clone()
+    bad_ver[4u64] = 2u8
+    let blen: u64 = bad_ver.len() - 8u64
+    let dig: u64 = std.hash.xxh64(bad_ver.view_of()[0u64..blen], 0u64)
+    wire.put_u64_le(mut bad_ver.view_of_mut(), blen, dig)
+    assert decode_pending_drops(bad_ver.view_of()).is_none()
+
+    // Non-Blood meta_id, zero hash, and zero amount are rejected even with valid digest.
+    let bad_mid: Vec<u8> = raw.clone()
+    wire.put_u32_le(mut bad_mid.view_of_mut(), 12u64 + 24u64, 5u32)
+    let dig_m: u64 = std.hash.xxh64(bad_mid.view_of()[0u64..blen], 0u64)
+    wire.put_u64_le(mut bad_mid.view_of_mut(), blen, dig_m)
+    assert decode_pending_drops(bad_mid.view_of()).is_none()
+
+    let bad_hash: Vec<u8> = raw.clone()
+    wire.put_u64_le(mut bad_hash.view_of_mut(), 12u64 + 16u64, 0u64)
+    let dig_h: u64 = std.hash.xxh64(bad_hash.view_of()[0u64..blen], 0u64)
+    wire.put_u64_le(mut bad_hash.view_of_mut(), blen, dig_h)
+    assert decode_pending_drops(bad_hash.view_of()).is_none()
+
+    let bad_amt: Vec<u8> = raw.clone()
+    wire.put_u32_le(mut bad_amt.view_of_mut(), 12u64 + 28u64, 0u32)
+    let dig_a: u64 = std.hash.xxh64(bad_amt.view_of()[0u64..blen], 0u64)
+    wire.put_u64_le(mut bad_amt.view_of_mut(), blen, dig_a)
+    assert decode_pending_drops(bad_amt.view_of()).is_none()
+}
+
+test "sim_drop_item_fault_conservation_break_shears_and_payments" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        marrow.Save.cfg_set("fwaystones.can_owners_redeem_payments", "true")
+        on_config_reload()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        let _u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -1.5f64, marrow.GAME_MODE_SURVIVAL)
+        let ws_h: u64 = variant_hash(.Stone)
+        let vine_h: u64 = content.id_hash_full(ITEM_VINE)
+        let shears_h: u64 = content.id_hash_full(ITEM_SHEARS)
+        let pearl_h: u64 = content.id_hash_full("minecraft:ender_pearl")
+
+        // 1. Cancellable break with drop_item fault cancels cleanly and preserves the waystone.
+        let _id1: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig { mask: marrow.SIM_FAULT_DROP_ITEM, skip: 0u16, count: 1u16 })
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            flags: marrow.EV_FLAG_CAN_HARVEST,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert marrow.sim_event_cancelled(sim)
+        assert live_snapshot().waystone_count == 1u64
+        assert dropped_total_matching(sim, ws_h) == 0i64
+        marrow.sim_clear_faults(sim)
+
+        // 2. Shears with drop_item fault keeps mossy=true; retry drops 1 vine and clears mossy.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(vine_h, 1i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, vine_h, 0u32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(shears_h, 1i64, 0u32))
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig { mask: marrow.SIM_FAULT_DROP_ITEM, skip: 0u16, count: 1u16 })
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, shears_h, 0u32)
+        assert dropped_total_matching(sim, vine_h) == 0i64
+        let .Some(wm1) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert wm1.mossy
+        marrow.sim_clear_faults(sim)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, shears_h, 0u32)
+        assert dropped_total_matching(sim, vine_h) == 1i64
+        let .Some(wm2) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert !wm2.mossy
+
+        // 3. Payment redemption with partial drop_item fault keeps the undropped remainder.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(0u64, 0i64, 0u32))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32) // claim ownership
+        if claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            if store_find_at_lower(sl[0u64].store, 0i32, 0i32, 64i32, 0i32) is .Some(wi) {
+                sl[0u64].store.waystones[wi].payments.push(PaymentEntry { item_hash: pearl_h, count: 80u32 })
+            }
+            release_state(move lease)
+        }
+        clear_drops(sim)
+        // First 64-item chunk succeeds, second 16-item chunk fails.
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig { mask: marrow.SIM_FAULT_DROP_ITEM, skip: 1u16, count: 1u16 })
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, EV_FLAG_SNEAKING)
+        assert dropped_total_matching(sim, pearl_h) == 64i64
+        let .Some(wp1) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert wp1.payments.len() == 1u64 && wp1.payments[0u64].count == 16u32
+        marrow.sim_clear_faults(sim)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, EV_FLAG_SNEAKING)
+        assert dropped_total_matching(sim, pearl_h) == 80i64
+        let .Some(wp2) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert wp2.payments.is_empty()
+
+        // 4. Committed player harvest with drop_item fault defers drop, survives save+reload,
+        //    flushes once on on_server_tick, and does not re-drop after a second reload.
+        clear_drops(sim)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig { mask: marrow.SIM_FAULT_DROP_ITEM, skip: 0u16, count: 2u16 })
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            flags: EV_FLAG_COMMITTED | marrow.EV_FLAG_CAN_HARVEST,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert live_snapshot().waystone_count == 0u64
+        assert dropped_total_matching(sim, ws_h) == 0i64
+        on_world_save()
+        on_world_load()
+        marrow.sim_clear_faults(sim)
+        on_server_tick()
+        assert dropped_total_matching(sim, ws_h) == 1i64
+        on_world_save()
+        on_world_load()
+        on_server_tick()
+        assert dropped_total_matching(sim, ws_h) == 1i64
+
+        // 5. Passive committed removal (player_id == 0, no CAN_HARVEST) still drops nothing.
+        clear_drops(sim)
+        let _id2: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 0u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            flags: EV_FLAG_COMMITTED,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        on_server_tick()
+        assert live_snapshot().waystone_count == 0u64
+        assert dropped_count(sim) == 0u64
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
