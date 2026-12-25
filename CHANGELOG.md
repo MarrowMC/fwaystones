@@ -2,6 +2,37 @@
 
 All notable changes to the unofficial Marrow port of Wraith Waystones (`fwaystones`) are documented here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Item-Safe Waystone Drops and Payments**: Breaking a waystone, shearing moss, or redeeming stored item payments no longer loses items if the server rejects an item drop. Failed cancellable breaks stay intact, and non-cancellable or secondary drops retry automatically from a saved queue. ([#2](https://github.com/MarrowMC/fwaystones/pull/2))
+- **Packed Abyss Watcher World Light**: The floating 3D Abyss Watcher now packs block and sky light levels into the `0..=240` `MeshInstance.light_mat` range via `marrow.pack_mesh_light` instead of raw `0..=15` values, matching the `v32.vert` shader contract. ([#3](https://github.com/MarrowMC/fwaystones/pull/3))
+- **Explicit Common Tag Bundling for Marrow `v0.3.9`**: `marrow.blood` now declares `include_c_tags: true` and `sdk: "^0.3.8"` so `marrow fuse` bundles the `#c:sandstone/*` common tags used by the Desert and Red Desert Waystone recipes. ([#3](https://github.com/MarrowMC/fwaystones/pull/3))
+
+### Core & Runtime
+
+#### Bug fixes
+
+- Attempted the primary waystone drop and sneak-break `MCP1` interning before removing the `WaystoneRecord` or clearing the paired half in `on_block_break`, cancelling the break if `WorldWrite.drop_item` fails so the waystone stays intact. ([#2](https://github.com/MarrowMC/fwaystones/pull/2))
+- Added a bounded, `xxh64`-checksummed `FWPD` v1 pending-drop retry queue (up to 1,024 entries / 64 KiB) that persists failed committed-break and secondary mossy-vine drops across world saves and flushes them in FIFO order on `on_server_tick`. ([#2](https://github.com/MarrowMC/fwaystones/pull/2))
+- Preserved the single-item drop on non-cancellable (`EV_FLAG_COMMITTED`) Survival player harvests of registered waystones when a valid tool is used, while keeping passive removals and nested paired-half clears at zero drops. ([#2](https://github.com/MarrowMC/fwaystones/pull/2))
+- Made moss shearing and stored `CostType.Item` payment redemption atomic on drop failure: moss stays applied if the vine drop fails, and undropped payment remainders stay stored on the waystone. ([#2](https://github.com/MarrowMC/fwaystones/pull/2))
+
+### Renderer
+
+#### Bug fixes
+
+- Packed raw `0..=15` `WorldRead.light_at` block and sky light levels with `marrow.pack_mesh_light` (`0..=240`) in `make_watcher_instance` (`render.blood`), with zero-allocation unit assertions covering scaling and clamping. ([#3](https://github.com/MarrowMC/fwaystones/pull/3))
+
+### CLI & Installers
+
+#### Improvements
+
+- Bumped `marrow.blood` to `version: "0.0.2"` and `sdk: "^0.3.8"` (verified on Marrow `v0.3.9` snapshot `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`) and added `include_c_tags: true` for `#c:sandstone/uncolored_blocks` and `#c:sandstone/red_blocks` recipe compatibility. ([#3](https://github.com/MarrowMC/fwaystones/pull/3))
+
+**Full Changelog**: https://github.com/MarrowMC/fwaystones/compare/v0.0.1...v0.0.2
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights

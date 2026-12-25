@@ -3,9 +3,9 @@
 Mod {
     id: "fwaystones"
     name: "Wraith Waystones (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "MIT"
     description: "Adds two-block-tall waystones and teleportation items to travel between discovered locations and dimensions. Unofficial Marrow port of LordDeatHunter/FabricWaystones (v3.3.6)."
@@ -25,6 +25,7 @@ Mod {
     ]
     has_config_screen: false
     update_checker: true
+    include_c_tags: true
     namespaces: ["fwaystones"]
     caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [

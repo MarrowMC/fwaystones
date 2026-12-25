@@ -8,7 +8,7 @@ This project is not made by, endorsed by, or affiliated with LordDeatHunter (Dea
 
 ## Status
 
-**`v0.0.1` (pre-release) - full functional parity on Minecraft `26.4.1`.** Requires Marrow `v0.3.8+` (verified on post-`v0.3.7` `main` `58fc9a0b`, `SDK_SCHEMA_HASH = 0x75E47FD5CE045EB3`).
+**`v0.0.2` (pre-release) - full functional parity on Minecraft `26.4.1`.** Requires Marrow `v0.3.9+` (`sdk: "^0.3.8"`, verified on `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`).
 
 See [`PARITY.md`](./PARITY.md) for the complete 16-surface parity table and verification receipts.
 

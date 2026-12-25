@@ -192,6 +192,7 @@ pub fn watcher_frame_uv_rect(tick: u64, frame_count: u32) -> [u16; 4] {
 }
 
 /// Builds a single camera-relative `MeshInstance` for an active waystone's floating Abyss Watcher.
+/// `block_light` and `sky_light` are raw Minecraft `0..=15` levels, packed to `0..=240` via `marrow.pack_mesh_light`.
 @budget(max_heap_allocs: 0)
 pub fn make_watcher_instance(
     w: WaystoneRecord,
@@ -214,7 +215,7 @@ pub fn make_watcher_instance(
         scale_yz: [0.5f32, 0.5f32]
         uv_rect
         rgba_le: 0xFFFF_FFFFu32
-        light_mat: [block_light, sky_light, 180u8, 255u8]
+        light_mat: [marrow.pack_mesh_light(block_light), marrow.pack_mesh_light(sky_light), 180u8, 255u8]
         meta: [0u16, 0u16, marrow.MESH_FLAG_UNSHADED, 0u16]
     }
 }

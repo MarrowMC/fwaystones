@@ -467,5 +467,9 @@ priv fn run_hot_path_zero_alloc(mut store: WaystoneStore) {
     let uv: [u16; 4] = watcher_frame_uv_rect(9u64, 8u32)
     let inst: marrow.MeshInstance = make_watcher_instance(store.waystones[0u64], cam, uv, 12u8, 15u8)
     assert inst.rel_pos_sx[3u64] == 0.5f32
+    assert inst.light_mat[0u64] == 192u8 && inst.light_mat[1u64] == 240u8
+    assert inst.light_mat[2u64] == 180u8 && inst.light_mat[3u64] == 255u8
+    let clamped: marrow.MeshInstance = make_watcher_instance(store.waystones[0u64], cam, uv, 25u8, 0u8)
+    assert clamped.light_mat[0u64] == 240u8 && clamped.light_mat[1u64] == 0u8
     assert search_matches(.ContainsSubsequence, "Hot", "ht")
 }
