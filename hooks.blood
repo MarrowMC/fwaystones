@@ -29,7 +29,7 @@ pub struct OpenSession {
     pub waystone_id: WaystoneId
 }
 
-/// One recorded player notice (for diagnostics/tests while `FW-GAP-06` `player_message` is pending).
+/// Most recent server-emitted player notice (mirrored alongside `WorldWrite.send_player_message` for tests).
 @derive(Eq)
 pub struct NoticeRecord {
     /// Target player entity ID.
@@ -72,6 +72,12 @@ pub struct LiveState {
     pub void_revive_count: u32
     /// Last teleport denial reason (for unit tests and diagnostics).
     pub last_deny: Option<TeleportDeny>
+    /// True when runtime `set_block_mining` overrides must be re-applied on the next server tick.
+    pub mining_dirty: bool
+    /// Session-stable `WaystoneDebugger` tooltip variant (`1..=4`, matching upstream `TOOLTIP_MESSAGE`).
+    pub debugger_tip_idx: u8
+    /// Number of village jigsaw pool entries registered in the current world.
+    pub jigsaw_added_count: u32
 }
 
 /// Creates a fresh default `LiveState`.
@@ -92,6 +98,9 @@ pub fn LiveState.new() -> LiveState {
         last_notice: NoticeRecord { player_id: 0u32, overlay: false, text: "" }
         void_revive_count: 0u32
         last_deny: .None
+        mining_dirty: false
+        debugger_tip_idx: 1u8
+        jigsaw_added_count: 0u32
     }
 }
 
@@ -170,11 +179,41 @@ priv fn is_player_alive_and_mode(player_id: u32) -> (bool, bool, bool, marrow.Pl
     }
 }
 
-// Returns `0` until `FW-GAP-07` exposes `WorldRead.player_perm_level(player_id)`.
-// Fails closed so non-owners can never spoof OP privileges outside `on_command_exec`.
-@budget(max_heap_allocs: 0)
-priv fn query_player_perm_level(_player_id: u32) -> u8 {
-    0u8
+priv fn query_player_perm_level(player_id: u32) -> u8 needs { marrow.WorldRead } {
+    if player_id == 0u32 {
+        return 0u8
+    }
+    marrow.WorldRead.player_perm_level(player_id)
+}
+
+priv fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Assets.localize(content.id_hash_full(key), mut buf)
+    if n > 0u32 && n <= 256u32 {
+        let s: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if s is .Some(val) && !val.is_empty() && val != key {
+            return val
+        }
+    }
+    fallback.clone()
+}
+
+priv fn strip_legacy_codes(s: str) -> str {
+    let n: u64 = s.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        // UTF-8 encoding of U+00A7 ('§') is 0xC2 0xA7.
+        if i + 2u64 < n && s.byte(i) == 0xC2u8 && s.byte(i + 1u64) == 0xA7u8 {
+            i += 3u64
+        } else {
+            b.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    b.to_str() ?? ""
 }
 
 priv fn read_block_state_name(state_id: u32) -> str needs { marrow.WorldRead } {
@@ -201,7 +240,8 @@ priv fn is_water_at(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.Wor
     if marrow.WorldRead.block_facts(states, mut facts) < 1u32 {
         return false
     }
-    (facts[0u64].flags & marrow.BLOCK_FLUID_WATER) != 0u32
+    let mask: u32 = marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE
+    (facts[0u64].flags & mask) == mask
 }
 
 priv fn resolve_variant_from_event(ev: marrow.EventContext) -> Option<WaystoneVariant> needs { marrow.WorldRead } {
@@ -219,27 +259,144 @@ priv fn resolve_variant_from_event(ev: marrow.EventContext) -> Option<WaystoneVa
     variant_from_state_name(wnm)
 }
 
-/// Writes the canonical blockstate for `w`'s lower (and, when host supports `half=upper`, upper) half.
+/// Reads `(facing, upper, mossy, generated, waterlogged)` for a waystone block event.
+/// Prefers the live 12-bit `stateKeyFor` packed into `ev.flags` bits `8..19` (because on the
+/// live runtime `ev.block_state_id` carries the mod block's `wire_def_id`, not a global state ID,
+/// and `WorldRead.get_block` may lag a just-placed block by one mirror flush).
+priv fn read_event_waystone_state(ev: marrow.EventContext) -> (Option<Facing>, bool, bool, bool, bool) needs { marrow.WorldRead } {
+    let ev_nm_raw: str = read_block_state_name(ev.block_state_id)
+    let ev_nm: str = if variant_from_state_name(ev_nm_raw).is_some() { ev_nm_raw } else { "" }
+    let w_nm_raw: str = read_block_state_name(marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z))
+    let w_nm: str = if variant_from_state_name(w_nm_raw).is_some() { w_nm_raw } else { "" }
+    let wl: bool = ev_nm.contains("waterlogged=true")
+        || w_nm.contains("waterlogged=true")
+        || is_water_at(ev.dim, ev.x, ev.y, ev.z)
+    let sk: u32 = (ev.flags >> EV_STATE_META_SHIFT) & EV_STATE_META_MASK
+    if decode_waystone_state_meta(sk) is .Some(dm) {
+        return (.Some(dm.facing), dm.upper, dm.mossy, dm.generated, wl)
+    }
+    let nm: str = if !ev_nm.is_empty() { ev_nm } else { w_nm }
+    (
+        facing_from_state_name(nm),
+        nm.contains("half=upper"),
+        nm.contains("mossy=true"),
+        nm.contains("generated=true"),
+        wl,
+    )
+}
+
+/// Writes the canonical 6-property blockstate for `w`'s lower and upper halves,
+/// preserving live bucket-toggled `waterlogged` values when already placed.
 priv fn sync_waystone_blockstates(w: WaystoneRecord, place_upper: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
     let active: bool = waystone_is_active(w)
-    let low_full: str = format_waystone_state_name(w.variant, w.facing, false, active, w.mossy, w.generated, w.waterlogged_lower)
+    let cur_low_nm: str = read_block_state_name(marrow.WorldRead.get_block(w.dim, w.x, w.y, w.z))
+    let wl_low: bool = if variant_from_state_name(cur_low_nm).is_some() {
+        cur_low_nm.contains("waterlogged=true")
+    } else {
+        w.waterlogged_lower
+    }
+    let low_full: str = format_waystone_state_name(w.variant, w.facing, false, active, w.mossy, w.generated, wl_low)
     if marrow.WorldRead.block_state_id(low_full) is .Some(lid) {
         marrow.WorldWrite.set_block(w.dim, w.x, w.y, w.z, lid)
-        if place_upper {
-            let hi_full: str = format_waystone_state_name(w.variant, w.facing, true, active, w.mossy, w.generated, w.waterlogged_upper)
-            if marrow.WorldRead.block_state_id(hi_full) is .Some(uid) {
-                marrow.WorldWrite.set_block(w.dim, w.x, w.y + 1i32, w.z, uid)
-            }
+    }
+    if place_upper {
+        let cur_hi_nm: str = read_block_state_name(marrow.WorldRead.get_block(w.dim, w.x, w.y + 1i32, w.z))
+        let wl_hi: bool = if variant_from_state_name(cur_hi_nm).is_some() {
+            cur_hi_nm.contains("waterlogged=true")
+        } else {
+            w.waterlogged_upper
         }
+        let hi_full: str = format_waystone_state_name(w.variant, w.facing, true, active, w.mossy, w.generated, wl_hi)
+        if marrow.WorldRead.block_state_id(hi_full) is .Some(uid) {
+            marrow.WorldWrite.set_block(w.dim, w.x, w.y + 1i32, w.z, uid)
+        }
+    }
+}
+
+priv fn apply_mining_overrides(mut st: LiveState) needs { marrow.WorldWrite } {
+    let eff_hardness: f32 = if st.cfg.permission_level_for_breaking_waystones == .None {
+        -1.0f32
+    } else {
+        st.cfg.waystone_block_hardness
+    }
+    let min_perm: u8 = if st.cfg.permission_level_for_breaking_waystones == .Op { 2u8 } else { 0u8 }
+    let tier_i: i32 = st.cfg.waystone_block_required_mining_level
+    let tier: u8 = if tier_i <= 0i32 { 0u8 } else if tier_i >= 4i32 { 4u8 } else { tier_i.to_u8() }
+    let vars: [WaystoneVariant; 9] = all_variants()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let _: bool = marrow.set_block_hardness(variant_hash(vars[i]), eff_hardness, tier, min_perm)
+        i += 1u64
+    }
+    let unbrk_gen: bool = st.cfg.worldgen.unbreakable_generated_waystones
+    let wi: u64 = 0u64
+    while wi < st.store.waystones.len() {
+        let d: i32 = st.store.waystones[wi].dim
+        let x: i32 = st.store.waystones[wi].x
+        let y: i32 = st.store.waystones[wi].y
+        let z: i32 = st.store.waystones[wi].z
+        if unbrk_gen && st.store.waystones[wi].generated {
+            let _: bool = marrow.set_pos_break_speed(d, x, y, z, 0.0f32, 0u8)
+            let _: bool = marrow.set_pos_break_speed(d, x, y + 1i32, z, 0.0f32, 0u8)
+        } else {
+            let _: bool = marrow.clear_pos_break_speed(d, x, y, z)
+            let _: bool = marrow.clear_pos_break_speed(d, x, y + 1i32, z)
+        }
+        wi += 1u64
+    }
+    st.mining_dirty = false
+}
+
+priv fn register_village_worldgen(mut st: LiveState) needs { marrow.WorldWrite } {
+    if !st.cfg.worldgen.generate_in_villages || st.cfg.worldgen.village_waystone_weight <= 0i32 {
         return
     }
-    // Before FW-GAP-02 wires `TBL_STATE_PROP`/`MBSP` on `MarrowBlock`, only the 3 built-in
-    // properties (`active`, `facing`, `waterlogged`) exist on the host; sync the lower block's
-    // active/facing/waterlogged state and do NOT place a bogus duplicate lower-half at `y + 1`.
-    let low_base: str = format_waystone_base_state_name(w.variant, w.facing, active, w.waterlogged_lower)
-    if marrow.WorldRead.block_state_id(low_base) is .Some(bid) {
-        marrow.WorldWrite.set_block(w.dim, w.x, w.y, w.z, bid)
+    let w_i: i32 = st.cfg.worldgen.village_waystone_weight
+    let weight: u16 = if w_i > 150i32 { 150u16 } else { w_i.to_u16() }
+    let min_i: i32 = st.cfg.worldgen.min_per_village
+    let max_i: i32 = st.cfg.worldgen.max_per_village
+    let min_v: u8 = if min_i < 0i32 { 0u8 } else if min_i > 255i32 { 255u8 } else { min_i.to_u8() }
+    let max_v: u8 = if max_i < min_v.to_i32() { min_v } else if max_i > 255i32 { 255u8 } else { max_i.to_u8() }
+    let grp: u64 = content.id_hash_full(JIGSAW_GROUP_ID)
+    let added: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.cfg.add_waystone_structure_piece.len() {
+        let pool: str = st.cfg.add_waystone_structure_piece[i].pool_id.clone()
+        let piece: str = st.cfg.add_waystone_structure_piece[i].piece.clone()
+        let tmpl: str = if piece.contains(":") { piece } else { "fwaystones:${piece}" }
+        if marrow.WorldWrite.jigsaw_pool_add(pool, tmpl, weight, marrow.JIGSAW_PROJ_RIGID, grp, min_v, max_v) {
+            added += 1u32
+        }
+        i += 1u64
     }
+    st.jigsaw_added_count = added
+}
+
+priv fn can_harvest_waystone(cfg: FwConfig, ev: marrow.EventContext) -> bool needs { marrow.WorldRead } {
+    let base_ok: bool = marrow.event_can_harvest(ev)
+    let req: i32 = cfg.waystone_block_required_mining_level
+    if req == 1i32 {
+        return base_ok
+    }
+    if req <= 0i32 {
+        return true
+    }
+    if !base_ok || ev.player_id == 0u32 {
+        return false
+    }
+    let exemplar: str = if req == 2i32 {
+        "minecraft:diamond_ore"
+    } else if req == 3i32 {
+        "minecraft:obsidian"
+    } else {
+        "minecraft:ancient_debris"
+    }
+    let .Some(ex_sid) = marrow.WorldRead.block_state_id(exemplar) else {
+        return false
+    }
+    let slot: u32 = hand_slot_index(ev.player_id, 0u8).to_u32()
+    let tc: u32 = marrow.WorldRead.block_tool_check(ev.player_id, slot, ex_sid)
+    (tc & marrow.TOOL_CHECK_CAN_HARVEST) != 0u32
 }
 
 priv fn is_waystone_block_present(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
@@ -383,6 +540,99 @@ priv fn shrink_slot_one(player_id: u32, slot: u16) -> bool needs { marrow.WorldR
     marrow.WorldWrite.set_player_slot(player_id, slot, next)
 }
 
+priv fn read_comp_bytes(meta_id: u32, key_id: str, max_bytes: u64) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == marrow.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+        return .None
+    }
+    let kh: u64 = if key_id.is_empty() { 0u64 } else { component.component_key_hash(key_id) }
+    let empty: [u8; 0] = []
+    let need: i64 = marrow.WorldRead.component_read(meta_id, kh, mut empty)
+    if need <= 0i64 || need.to_u64() > max_bytes {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_read(meta_id, kh, mut buf.view_of_mut())
+    if got != need {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn read_bound_from_meta(meta_id: u32) -> Option<WaystoneId> needs { marrow.WorldRead } {
+    if meta_id == marrow.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+        return .None
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    let got: i64 = marrow.WorldRead.component_read(meta_id, component.component_key_hash(COMP_KEY_BOUND_WAYSTONE), mut buf)
+    if got != 32i64 {
+        return .None
+    }
+    decode_bound_waystone_bytes(buf)
+}
+
+priv fn read_scroll_from_meta(meta_id: u32) -> Option<Vec<WaystoneId>> needs { marrow.WorldRead } {
+    let max_b: u64 = 4u64 + MAX_SCROLL_WAYSTONES * 32u64
+    let .Some(raw) = read_comp_bytes(meta_id, COMP_KEY_WAYSTONES, max_b) else {
+        return .None
+    }
+    decode_scroll_bytes(raw.view_of())
+}
+
+priv fn read_waystone_data_from_meta(meta_id: u32) -> Option<StoredWaystoneItemData> needs { marrow.WorldRead } {
+    let .Some(raw) = read_comp_bytes(meta_id, COMP_KEY_WAYSTONE_DATA, 4096u64) else {
+        return .None
+    }
+    decode_waystone_item_bytes(raw.view_of())
+}
+
+priv fn has_custom_name_meta(meta_id: u32) -> bool needs { marrow.WorldRead } {
+    if meta_id == marrow.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+        return false
+    }
+    let empty: [u8; 0] = []
+    marrow.WorldRead.component_read(meta_id, component.component_key_hash(component.KEY_CUSTOM_NAME), mut empty) > 0i64
+}
+
+/// Losslessly merges `overlay` onto `base_mid` (preserving sibling components such as `minecraft:custom_name`).
+priv fn merge_patch_onto(base_mid: u32, overlay: component.ComponentPatch) -> Option<u32> needs { marrow.WorldWrite } {
+    if base_mid == marrow.META_ID_INVALID {
+        return .None
+    }
+    let .Some(raw) = component.encode_patch_checked(overlay) else {
+        return .None
+    }
+    if raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return .None
+    }
+    let merged: u32 = marrow.WorldWrite.component_merge(base_mid, raw.view_of())
+    if merged == marrow.META_ID_INVALID {
+        return .None
+    }
+    .Some(merged)
+}
+
+/// Losslessly removes a single mod component key from `base_mid`, returning `META_ID_EMPTY` (`0`) when empty
+/// and preserving all sibling components (never emitting a `!fwaystones:*` tombstone to vanilla codecs).
+priv fn clear_comp_key_from_meta(base_mid: u32, key_id: str) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if base_mid == marrow.META_ID_EMPTY {
+        return .Some(marrow.META_ID_EMPTY)
+    }
+    if base_mid == marrow.META_ID_INVALID {
+        return .None
+    }
+    let .Some(full_raw) = read_comp_bytes(base_mid, "", marrow.CMD_COMPONENT_INTERN_MAX_BYTES) else {
+        return .None
+    }
+    let .Some(patch) = component.decode_patch(full_raw.view_of()) else {
+        return .None
+    }
+    let _: bool = component.ComponentPatch.clear_key(mut patch, key_id)
+    if component.ComponentPatch.is_empty(patch) {
+        return .Some(marrow.META_ID_EMPTY)
+    }
+    merge_patch_onto(marrow.META_ID_EMPTY, patch)
+}
+
 priv fn intern_and_publish_patch(mut st: LiveState, patch: component.ComponentPatch) -> Option<u32> needs { marrow.WorldWrite, marrow.Save } {
     let .Some(mid) = component.ComponentInternTable.intern_patch(mut st.meta, patch) else {
         return .None
@@ -440,18 +690,84 @@ priv fn play_world_sound(id: str, dim: i32, x: f64, y: f64, z: f64) needs { marr
     marrow.WorldWrite.play_sound(sound_hash(id), 0u64, dim, marrow.Vec3d { x, y, z }, 1.0f32, 1.0f32, 0u16)
 }
 
-priv fn notify_player(mut st: LiveState, player_id: u32, overlay: bool, text: str) needs { marrow.Core, marrow.Net } {
-    st.last_notice = NoticeRecord { player_id, overlay, text: text.clone() }
-    // Note: vanilla `ServerPlayer.sendSystemMessage` / `sendOverlayMessage` awaits FW-GAP-06
-    // (`WorldWrite.player_message`). We intentionally do NOT abuse `Admin.broadcast` (which
-    // requires `CAP_HOST` and leaks private messages to every player).
-    marrow.Core.log(.Info, "[fwaystones] -> p${player_id}: ${text}")
-    if player_id != 0u32 {
-        send_s2c(player_id, .Notify { overlay, text: text.clone() })
+priv fn play_player_sound(id: str, dim: i32, x: f64, y: f64, z: f64) needs { marrow.WorldWrite } {
+    marrow.WorldWrite.play_sound(sound_hash(id), 0u64, dim, marrow.Vec3d { x, y, z }, 1.0f32, 1.0f32, wire.SOUND_SRC_PLAYERS)
+}
+
+priv fn spawn_burst(dim: i32, id: str, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, speed: f32, count: u32, force: bool) needs { marrow.WorldWrite } {
+    let flags: u32 = if force { marrow.PARTICLE_FLAG_FORCE } else { 0u32 }
+    let _: bool = marrow.WorldWrite.spawn_particle(
+        dim,
+        content.id_hash_full(id),
+        marrow.Vec3d { x, y, z },
+        marrow.Vec3d { x: dx, y: dy, z: dz },
+        speed,
+        count,
+        0u64,
+        flags,
+    )
+}
+
+priv fn rng_unit_f64(mut rng: u64) -> f64 {
+    (rng_next_u64(mut rng) >> 11u64).to_f64() / 9007199254740992.0f64
+}
+
+/// Emits upstream `WaystoneBlockEntity.addParticle` ambient `enchant` / `portal` particles
+/// streaming between an active waystone and a nearby player (`<= 4.5` blocks).
+priv fn emit_ambient_waystone_particle(mut rng: u64, w: WaystoneRecord, ppos: marrow.Vec3d) needs { marrow.WorldWrite } {
+    let is_enchant: bool = rng_bound(mut rng, 10u64) > 7u64
+    let part_id: str = if is_enchant { PART_ENCHANT } else { PART_PORTAL }
+    let j: f64 = if rng_bound(mut rng, 2u64) == 0u64 { -1.0f64 } else { 1.0f64 }
+    let k: f64 = if rng_bound(mut rng, 2u64) == 0u64 { -1.0f64 } else { 1.0f64 }
+    let wx: f64 = w.x.to_f64()
+    let wy: f64 = w.y.to_f64()
+    let wz: f64 = w.z.to_f64()
+    let y: f64 = wy + 1.0f64
+    let rd: u64 = rng_bound(mut rng, 10u64)
+    if rd > 5u64 {
+        if is_enchant {
+            spawn_burst(
+                w.dim, part_id,
+                ppos.x, ppos.y + 1.5f64, ppos.z,
+                (wx + 0.5f64 - ppos.x), (y - 1.25f64 - ppos.y), (wz + 0.5f64 - ppos.z),
+                1.0f32, 0u32, false,
+            )
+        } else {
+            let r1: f64 = rng_unit_f64(mut rng)
+            let r2: f64 = rng_unit_f64(mut rng)
+            let r3: f64 = rng_unit_f64(mut rng)
+            spawn_burst(
+                w.dim, part_id,
+                wx + 0.5f64, y + 0.8f64, wz + 0.5f64,
+                (ppos.x - wx) - r1, (ppos.y - wy - 0.5f64) - r2 * 0.5f64, (ppos.z - wz) - r3,
+                1.0f32, 0u32, false,
+            )
+        }
     }
-    if st.ui.screen != .None {
-        st.ui.status_text = text.clone()
-        st.ui.status_ticks = 80u16
+    if rd > 8u64 {
+        let r1: f64 = rng_unit_f64(mut rng)
+        let r2: f64 = rng_unit_f64(mut rng)
+        let r3: f64 = rng_unit_f64(mut rng)
+        spawn_burst(
+            w.dim, part_id,
+            wx + 0.5f64, wy + 1.8f64, wz + 0.5f64,
+            r1 * j, (r2 - 0.25f64) * 0.125f64, r3 * k,
+            1.0f32, 0u32, false,
+        )
+    }
+}
+
+priv fn notify_player(mut st: LiveState, player_id: u32, overlay: bool, text: str) needs { marrow.WorldWrite, marrow.Net } {
+    st.last_notice = NoticeRecord { player_id, overlay, text: text.clone() }
+    let kind: u8 = if overlay { marrow.MSG_KIND_ACTIONBAR } else { marrow.MSG_KIND_SYSTEM }
+    let _: bool = marrow.WorldWrite.send_player_message(player_id, kind, text)
+    if overlay && player_id != 0u32 {
+        let plain: str = strip_legacy_codes(text)
+        send_s2c(player_id, .Notify { overlay: true, text: plain.clone() })
+        if !st.client_has_remote_sync && st.ui.screen != .None {
+            st.ui.status_text = move plain
+            st.ui.status_ticks = 80u16
+        }
     }
 }
 
@@ -672,6 +988,7 @@ priv fn set_waystone_owner(
         if !was_owned {
             play_world_sound(SND_BEACON_POWER_SELECT, dim, wx, wy, wz)
             play_world_sound(SND_AMETHYST_HIT, dim, wx, wy, wz)
+            spawn_burst(dim, PART_ENCHANT, wx, wy + 1.0f64, wz, 0.45f64, 0.7f64, 0.45f64, 0.6f32, 24u32, false)
         }
         st.store.waystones[idx].owner = new_owner
         st.store.waystones[idx].owner_name = new_name.clone()
@@ -778,6 +1095,7 @@ pub fn execute_teleport(
     let item_cnt: i64 = if cost_item_h != 0u64 { count_player_item(player_id, cost_item_h) } else { 0i64 }
     let cd_now: i32 = st.store.players[pi].teleport_cooldown
 
+    let prev_ex: f32 = marrow.WorldRead.player_exhaustion(player_id) ?? 0.0f32
     let snap: PlayerEconomySnapshot = PlayerEconomySnapshot {
         alive
         free_mode
@@ -785,7 +1103,7 @@ pub fn execute_teleport(
         absorption: vitals.absorption
         food: vitals.food
         saturation: vitals.saturation
-        exhaustion: 0.0f32
+        exhaustion: prev_ex
         xp_level: xp_lvl
         xp_progress: xp_prog
         cost_item_count: item_cnt
@@ -814,26 +1132,28 @@ pub fn execute_teleport(
         return .Err(.UnsafeLanding)
     }
 
-    // Atomic check-then-deduct (fails closed if the host cannot apply the deduction).
+    // Atomic check-then-deduct (fails closed if the host rejects the deduction).
+    let _xp_tot_unused: i32 = xp_tot_before
     let item_undo: Vec<(u16, marrow.StackHandle)> = Vec.new<(u16, marrow.StackHandle)>()
     let xp_deducted: i32 = 0i32
+    let lvl_deducted: i32 = 0i32
+    let ex_deducted: bool = false
     let ct: CostType = st.cfg.teleportation_cost.cost_type
     if cost > 0i32 {
         match ct {
             .None => {},
             .Hunger => {
-                // Blocked on FW-GAP-04 (`WorldWrite.player_add_exhaustion`). Fail closed.
-                st.last_deny = .Some(.CostDeductionUnavailable)
-                notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
-                return .Err(.CostDeductionUnavailable)
+                let ex_amt: f32 = cost.to_f32() * 4.0f32
+                if !std.f32.is_finite(ex_amt) || !marrow.WorldWrite.player_add_exhaustion(player_id, ex_amt) {
+                    st.last_deny = .Some(.CostDeductionUnavailable)
+                    notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
+                    return .Err(.CostDeductionUnavailable)
+                }
+                ex_deducted = true
             },
             .Experience => {
                 let new_tot: i32 = marrow.WorldWrite.player_add_xp(player_id, -cost)
-                let (al, ap, at): (i32, f32, i32) = marrow.WorldRead.player_xp(player_id)
-                let changed: bool = at < xp_tot_before || al < xp_lvl || ap < xp_prog
-                let _nt: i32 = new_tot
-                if !changed {
-                    // Live `snap-f2ab81b0` `player_add_xp` is a no-op (FW-GAP-01): fail closed!
+                if new_tot < 0i32 {
                     st.last_deny = .Some(.CostDeductionUnavailable)
                     notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
                     return .Err(.CostDeductionUnavailable)
@@ -841,21 +1161,13 @@ pub fn execute_teleport(
                 xp_deducted = cost
             },
             .Level => {
-                let .Some(pts) = xp_points_for_level_deduction(xp_lvl, xp_prog, cost) else {
-                    st.last_deny = .Some(.InsufficientLevel)
-                    return .Err(.InsufficientLevel)
+                let new_lvl: i32 = marrow.WorldWrite.player_add_xp_levels(player_id, -cost)
+                if new_lvl < 0i32 {
+                    st.last_deny = .Some(.CostDeductionUnavailable)
+                    notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
+                    return .Err(.CostDeductionUnavailable)
                 }
-                if pts > 0i32 {
-                    let _new_tot: i32 = marrow.WorldWrite.player_add_xp(player_id, -pts)
-                    let (al, _ap, at): (i32, f32, i32) = marrow.WorldRead.player_xp(player_id)
-                    if al >= xp_lvl && at >= xp_tot_before {
-                        // Live `snap-f2ab81b0` `player_add_xp` is a no-op (FW-GAP-01): fail closed!
-                        st.last_deny = .Some(.CostDeductionUnavailable)
-                        notify_player(mut st, player_id, true, deny_message(.CostDeductionUnavailable))
-                        return .Err(.CostDeductionUnavailable)
-                    }
-                    xp_deducted = pts
-                }
+                lvl_deducted = cost
             },
             .Item => {
                 if !remove_player_item_atomic(player_id, cost_item_h, cost, mut item_undo) {
@@ -887,13 +1199,19 @@ pub fn execute_teleport(
         let _: bool = marrow.WorldWrite.entity_dismount(live_player_entity_id(player_id))
     }
 
-    // Execute teleport (with rollback of items/XP on failure).
+    // Execute teleport (CMD_TELEPORT also calls stopRiding() and resetFallDistance(); rollback on failure).
     if !marrow.WorldWrite.player_teleport(player_id, dest.dim, spot.pos, spot.yaw, 0.0f32) {
         if !item_undo.is_empty() {
             rollback_slots(player_id, item_undo.view_of())
         }
         if xp_deducted > 0i32 {
             let _: i32 = marrow.WorldWrite.player_add_xp(player_id, xp_deducted)
+        }
+        if lvl_deducted > 0i32 {
+            let _: i32 = marrow.WorldWrite.player_add_xp_levels(player_id, lvl_deducted)
+        }
+        if ex_deducted {
+            let _: bool = marrow.WorldWrite.player_set_food(player_id, 0i32, 0.0f32, prev_ex, marrow.FOOD_MASK_EXHAUSTION)
         }
         st.last_deny = .Some(.TeleportFailed)
         notify_player(mut st, player_id, true, deny_message(.TeleportFailed))
@@ -920,12 +1238,14 @@ pub fn execute_teleport(
     // Consume 1 Abyss Watcher in Survival (0 in Creative) and play glass-break sound.
     if source == .AbyssWatcher && !creative && abyss_slot != SLOT_NONE {
         if shrink_slot_one(player_id, abyss_slot) {
-            play_world_sound(SND_GLASS_BREAK, dest.dim, spot.pos.x, spot.pos.y, spot.pos.z)
+            play_player_sound(SND_GLASS_BREAK, dest.dim, spot.pos.x, spot.pos.y, spot.pos.z)
         }
     }
 
-    // Departure and arrival teleport sounds (matches upstream 6-block / cross-dim check).
+    // Departure and arrival teleport sounds & portal particle bursts (matches upstream 6-block / cross-dim check).
     play_world_sound(SND_ENDERMAN_TELEPORT, pdim, ppos.x, ppos.y, ppos.z)
+    spawn_burst(pdim, PART_PORTAL, ppos.x, ppos.y + 1.0f64, ppos.z, 0.35f64, 0.7f64, 0.35f64, 0.35f32, 24u32, false)
+    spawn_burst(dest.dim, PART_PORTAL, spot.pos.x, spot.pos.y + 1.0f64, spot.pos.z, 0.35f64, 0.7f64, 0.35f64, 0.35f32, 24u32, false)
     let dx: f64 = spot.pos.x - ppos.x
     let dy: f64 = spot.pos.y - ppos.y
     let dz: f64 = spot.pos.z - ppos.z
@@ -938,9 +1258,11 @@ pub fn execute_teleport(
     .Ok(())
 }
 
-/// Core Void Totem death-protection handler (ready to be invoked from `FW-GAP-05`'s
-/// `LivingEntity.checkTotemDeathProtection` hook; intentionally NOT wired to pre-mitigation
-/// `hurtServer` HEAD so non-lethal/blocked hits never waste a totem).
+/// Void Totem death-protection handler invoked from `on_living_death` (`LIVING_DEATH_EV_TOTEM_CHECK`).
+/// Matches upstream `LivingEntityMixin.revive`: consumes 1 held Void Totem (0 in Creative),
+/// sets health to `1.0`, clears all effects, grants Regen II (900t) / Absorption II (100t) /
+/// Fire Resistance I (800t), triggers client `display_item_activation` + totem particles + sound,
+/// and teleports to the bound waystone (or a random discovered waystone if unbound).
 /// Returns `true` when death should be prevented (`teleported || !bypasses_invuln`).
 pub fn try_trigger_void_totem(
     mut st: LiveState,
@@ -951,29 +1273,19 @@ pub fn try_trigger_void_totem(
     if slot == SLOT_NONE {
         return false
     }
+    let (_alive, creative, _fm, _v): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(player_id)
     let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
     let mid: u32 = stack_meta_id(sh)
-    let bound: Option<WaystoneId> = if mid != 0u32 {
-        match component.ComponentInternTable.lookup_patch(st.meta, mid) {
-            .Some(p) => read_bound_waystone_patch(p),
-            .None => .None,
-        }
-    } else {
-        .None
-    }
-    if !shrink_slot_one(player_id, slot) {
+    let bound: Option<WaystoneId> = read_bound_from_meta(mid)
+    if !creative && !shrink_slot_one(player_id, slot) {
         return false
     }
-    // Grant vanilla totem revive effects (Regeneration II 900t, Absorption II 100t, Fire Resistance I 800t).
-    // Note: `setHealth(1.0F)` and `removeAllEffects()` await `FW-GAP-05` opcodes.
+    let _: bool = marrow.WorldWrite.player_set_health(player_id, 1.0f32)
+    let _: bool = marrow.WorldWrite.player_clear_effects(player_id)
     let eid_bits: u64 = live_player_entity_id(player_id).bits
     let _: bool = marrow.WorldWrite.player_effect(eid_bits, content.id_hash_full(EFF_REGENERATION), 900i32, 1u8, false, true)
     let _: bool = marrow.WorldWrite.player_effect(eid_bits, content.id_hash_full(EFF_ABSORPTION), 100i32, 1u8, false, true)
     let _: bool = marrow.WorldWrite.player_effect(eid_bits, content.id_hash_full(EFF_FIRE_RESISTANCE), 800i32, 0u8, false, true)
-    send_s2c(player_id, .VoidRevive)
-    let pdim: i32 = marrow.WorldRead.player_dim(player_id)
-    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
-    play_world_sound(SND_TOTEM_USE, pdim, ppos.x, ppos.y, ppos.z)
 
     let target: Option<WaystoneId> = match bound {
         .Some(id) => .Some(id),
@@ -996,6 +1308,22 @@ pub fn try_trigger_void_totem(
         .Some(tid) => execute_teleport(mut st, player_id, tid, .VoidTotem, waystone_id_zero(), false, false) is .Ok(_),
         .None => false,
     }
+    let (adim, apos): (i32, marrow.Vec3d) = if teleported {
+        match target {
+            .Some(tid) => if store_find_by_id(st.store, tid) is .Some(di) {
+                let dw: WaystoneRecord = clone_waystone(st.store.waystones[di])
+                (dw.dim, marrow.Vec3d { x: dw.x.to_f64() + 0.5f64, y: dw.y.to_f64() + 0.5f64, z: dw.z.to_f64() + 0.5f64 })
+            } else {
+                (marrow.WorldRead.player_dim(player_id), marrow.WorldRead.player_pos(player_id))
+            },
+            .None => (marrow.WorldRead.player_dim(player_id), marrow.WorldRead.player_pos(player_id)),
+        }
+    } else {
+        (marrow.WorldRead.player_dim(player_id), marrow.WorldRead.player_pos(player_id))
+    }
+    play_player_sound(SND_TOTEM_USE, adim, apos.x, apos.y, apos.z)
+    spawn_burst(adim, PART_TOTEM, apos.x, apos.y + 1.0f64, apos.z, 0.4f64, 0.8f64, 0.4f64, 0.4f32, 32u32, true)
+    send_s2c(player_id, .VoidRevive { meta_id: mid })
     teleported || !bypasses_invuln
 }
 
@@ -1045,6 +1373,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
     if seed != 0u64 {
         sl[0u64].rng = seed ^ 0x4657_5753_2026_0001u64
     }
+    sl[0u64].debugger_tip_idx = (rng_bound(mut sl[0u64].rng, 4u64) + 1u64).to_u8()
     sl[0u64].cfg = load_config()
     ui_clear_screen(mut sl[0u64].ui)
     release_state(move lease)
@@ -1072,6 +1401,7 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, ma
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     sl[0u64].cfg = load_config()
+    sl[0u64].mining_dirty = true
     let pids: [u32; 128] = [0u32; 128]
     let n: u32 = marrow.WorldRead.player_list(mut pids)
     let i: u64 = 0u64
@@ -1136,6 +1466,9 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
         sl[0u64].client_waystones.push(clone_waystone(sl[0u64].store.waystones[i]))
         i += 1u64
     }
+    sl[0u64].jigsaw_added_count = 0u32
+    register_village_worldgen(mut sl[0u64])
+    apply_mining_overrides(mut sl[0u64])
     sl[0u64].dirty = false
     release_state(move lease)
 }
@@ -1184,11 +1517,60 @@ pub fn on_player_leave() needs { marrow.Core } {
 // Tick & input hooks
 // ---------------------------------------------------------------------------
 
-/// Server tick: decrements teleport cooldowns and validates open screen reach/held items.
+/// Server tick: applies pending mining overrides, decrements cooldowns, emits ambient particles,
+/// and validates open screen reach/held items.
 pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].mining_dirty {
+        apply_mining_overrides(mut sl[0u64])
+    }
     tick_all_cooldowns(mut sl[0u64].store)
+
+    // Ambient enchant/portal particles for active waystones with a player within 4.5 blocks.
+    if !sl[0u64].store.waystones.is_empty() {
+        let pids: [u32; 64] = [0u32; 64]
+        let pn: u64 = marrow.WorldRead.player_list(mut pids).to_u64()
+        let pcount: u64 = if pn > 64u64 { 64u64 } else { pn }
+        if pcount > 0u64 {
+            let r2: f64 = WAYSTONE_TRACK_RADIUS * WAYSTONE_TRACK_RADIUS
+            let rng_tmp: u64 = sl[0u64].rng
+            let wi: u64 = 0u64
+            while wi < sl[0u64].store.waystones.len() {
+                if waystone_is_active(sl[0u64].store.waystones[wi]) {
+                    let wd: i32 = sl[0u64].store.waystones[wi].dim
+                    let wx: f64 = sl[0u64].store.waystones[wi].x.to_f64() + 0.5f64
+                    let wy: f64 = sl[0u64].store.waystones[wi].y.to_f64() + 0.5f64
+                    let wz: f64 = sl[0u64].store.waystones[wi].z.to_f64() + 0.5f64
+                    let best_d2: f64 = r2 + 1.0f64
+                    let best_pos: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+                    let found: bool = false
+                    let pi: u64 = 0u64
+                    while pi < pcount {
+                        let pid: u32 = pids[pi]
+                        if marrow.WorldRead.player_dim(pid) == wd {
+                            let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+                            let dx: f64 = pp.x - wx
+                            let dy: f64 = pp.y - wy
+                            let dz: f64 = pp.z - wz
+                            let d2: f64 = dx * dx + dy * dy + dz * dz
+                            if d2 <= r2 && d2 < best_d2 {
+                                best_d2 = d2
+                                best_pos = pp
+                                found = true
+                            }
+                        }
+                        pi += 1u64
+                    }
+                    if found {
+                        emit_ambient_waystone_particle(mut rng_tmp, sl[0u64].store.waystones[wi], best_pos)
+                    }
+                }
+                wi += 1u64
+            }
+            sl[0u64].rng = rng_tmp
+        }
+    }
 
     // Validate `stillValid` on active server-side open sessions.
     let i: u64 = 0u64
@@ -1349,30 +1731,39 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let .Some(variant) = resolve_variant_from_event(ev) else {
         return
     }
-    let st_name: str = read_block_state_name(ev.block_state_id)
-    if st_name.contains("half=upper") {
+    let (ev_facing, is_upper, is_mossy, is_gen, wl_low): (Option<Facing>, bool, bool, bool, bool) = read_event_waystone_state(ev)
+    if is_upper {
         return
     }
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
-    let facing: Facing = match facing_from_state_name(st_name) {
+    let by_player: bool = ev.player_id != 0u32
+    if !by_player {
+        // Non-player placement (/setblock, /fill, structure NBT, WorldWrite.set_block):
+        // never clobber an existing record or register directly atop a tracked lower half.
+        if store_find_at_lower(sl[0u64].store, ev.dim, ev.x, ev.y, ev.z).is_some()
+            || store_find_at_lower(sl[0u64].store, ev.dim, ev.x, ev.y - 1i32, ev.z).is_some()
+        {
+            release_state(move lease)
+            return
+        }
+    }
+
+    let facing: Facing = match ev_facing {
         .Some(f) => f,
-        .None => {
-            let wst: str = read_block_state_name(marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z))
-            match facing_from_state_name(wst) {
-                .Some(f2) => f2,
-                .None => match marrow.WorldRead.player_pose(ev.player_id) {
-                    .Some((_p, yaw, _pitch)) => facing_opposite_from_yaw(yaw),
-                    .None => .North,
-                },
+        .None => if by_player {
+            match marrow.WorldRead.player_pose(ev.player_id) {
+                .Some((_p, yaw, _pitch)) => facing_opposite_from_yaw(yaw),
+                .None => .North,
             }
+        } else {
+            .North
         },
     }
 
     let dim_name: str = resolve_dim_name(ev.dim)
     let id: WaystoneId = create_waystone_id(dim_name, ev.x, ev.y, ev.z)
-    let wl_low: bool = st_name.contains("waterlogged=true") || is_water_at(ev.dim, ev.x, ev.y, ev.z)
     let wl_hi: bool = is_water_at(ev.dim, ev.x, ev.y + 1i32, ev.z)
 
     let name: str = generate_waystone_name(mut sl[0u64].rng)
@@ -1382,17 +1773,16 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let owner_name: str = ""
     let payments: Vec<PaymentEntry> = Vec.new<PaymentEntry>()
 
-    // Restore sneak-broken waystone data from `ev.meta_id` when present.
-    if ev.meta_id != 0u32 {
-        if component.ComponentInternTable.lookup_patch(sl[0u64].meta, ev.meta_id) is .Some(patch) {
-            if read_waystone_item_patch(patch) is .Some(saved) {
-                name = saved.name
-                is_global = saved.is_global
-                color = saved.color
-                owner = saved.owner
-                owner_name = saved.owner_name
-                payments = saved.payments
-            }
+    // Restore sneak-broken waystone data only when `EV_FLAG_ITEM_META` confirms `ev.meta_id`
+    // is a real item-stack component ID (otherwise the runtime copies 12-bit `stateMeta` there).
+    if by_player && (ev.flags & EV_FLAG_ITEM_META) != 0u32 && ev.meta_id != 0u32 {
+        if read_waystone_data_from_meta(ev.meta_id) is .Some(saved) {
+            name = saved.name
+            is_global = saved.is_global
+            color = saved.color
+            owner = saved.owner
+            owner_name = saved.owner_name
+            payments = saved.payments
         }
     }
 
@@ -1407,8 +1797,8 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         variant
         facing
         is_global
-        mossy: false
-        generated: false
+        mossy: is_mossy
+        generated: is_gen
         waterlogged_lower: wl_low
         waterlogged_upper: wl_hi
         owner
@@ -1421,7 +1811,14 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     }
     let snap: WaystoneRecord = clone_waystone(rec)
     let _: bool = store_upsert_waystone(mut sl[0u64].store, move rec)
-    sync_waystone_blockstates(snap, true)
+    if is_gen && sl[0u64].cfg.worldgen.unbreakable_generated_waystones {
+        sl[0u64].mining_dirty = true
+    }
+    // Match upstream `WaystoneBlock.setPlacedBy`: only entity placement writes the upper half.
+    // Structures and `/setblock` supply their own exact blockstates (including `waterlogged` and `half=upper`).
+    if by_player {
+        sync_waystone_blockstates(snap, true)
+    }
     mark_dirty(mut sl[0u64])
     broadcast_waystones(mut sl[0u64])
     release_state(move lease)
@@ -1434,14 +1831,45 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
-    let .Some((idx, is_upper)) = store_find_at_either_half(sl[0u64].store, ev.dim, ev.x, ev.y, ev.z) else {
-        release_state(move lease)
-        return
-    }
     let committed: bool = (ev.flags & EV_FLAG_COMMITTED) != 0u32
     let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
     let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
-    let can_harvest: bool = (ev.flags & EV_FLAG_CAN_HARVEST_PENDING) != 0u32
+    let can_harvest: bool = can_harvest_waystone(sl[0u64].cfg, ev)
+
+    let .Some((idx, is_upper)) = store_find_at_either_half(sl[0u64].store, ev.dim, ev.x, ev.y, ev.z) else {
+        // Handle unregistered worldgen/NBT/command-placed 2-block-tall waystones cleanly.
+        if resolve_variant_from_event(ev) is .Some(uv) {
+            let (_uf, u_upper, u_mossy, u_gen, _uwl): (Option<Facing>, bool, bool, bool, bool) = read_event_waystone_state(ev)
+            if !committed && ev.player_id != 0u32 {
+                let perm: u8 = query_player_perm_level(ev.player_id)
+                let denied: bool = (sl[0u64].cfg.worldgen.unbreakable_generated_waystones && u_gen)
+                    || sl[0u64].cfg.permission_level_for_breaking_waystones == .None
+                    || (sl[0u64].cfg.permission_level_for_breaking_waystones == .Op && perm < 2u8)
+                if denied {
+                    marrow.Core.cancel_event()
+                    release_state(move lease)
+                    return
+                }
+            }
+            marrow.Core.suppress_vanilla_drops()
+            let by: i32 = if u_upper { ev.y - 1i32 } else { ev.y }
+            let other_y: i32 = if u_upper { by } else { by + 1i32 }
+            if !committed && is_waystone_block_present(ev.dim, ev.x, other_y, ev.z) {
+                marrow.WorldWrite.set_block(ev.dim, ev.x, other_y, ev.z, 0u32)
+            }
+            if !committed && !creative && ev.player_id != 0u32 && can_harvest {
+                let dx: f64 = ev.x.to_f64() + 0.5f64
+                let dy: f64 = (by + 1i32).to_f64() + 0.5f64
+                let dz: f64 = ev.z.to_f64() + 0.5f64
+                drop_item_at(ev.dim, dx, dy, dz, variant_hash(uv), 0u32, 1i64)
+                if u_mossy {
+                    drop_item_at(ev.dim, dx, dy, dz, content.id_hash_full(ITEM_VINE), 0u32, 1i64)
+                }
+            }
+        }
+        release_state(move lease)
+        return
+    }
 
     if !committed && ev.player_id != 0u32 {
         let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
@@ -1461,6 +1889,8 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     }
     marrow.Core.suppress_vanilla_drops()
 
+    let _: bool = marrow.clear_pos_break_speed(removed.dim, removed.x, removed.y, removed.z)
+    let _: bool = marrow.clear_pos_break_speed(removed.dim, removed.x, removed.y + 1i32, removed.z)
     let other_y: i32 = if is_upper { removed.y } else { removed.y + 1i32 }
     if is_waystone_block_present(removed.dim, removed.x, other_y, removed.z) {
         marrow.WorldWrite.set_block(removed.dim, removed.x, other_y, removed.z, 0u32)
@@ -1478,11 +1908,10 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     }
 
     // Drop exact 1 waystone (+ 1 vine if mossy) when harvested with a valid tool in Survival.
-    // Note: `EV_FLAG_CAN_HARVEST_PENDING` is populated by core once FW-GAP-03 lands.
     if !committed && !creative && ev.player_id != 0u32 && can_harvest {
         let drop_mid: u32 = if sl[0u64].cfg.store_waystone_data_on_sneak_break && sneaking {
             let patch: component.ComponentPatch = build_waystone_item_patch(removed)
-            intern_and_publish_patch(mut sl[0u64], patch) ?? 0u32
+            merge_patch_onto(marrow.META_ID_EMPTY, patch) ?? (intern_and_publish_patch(mut sl[0u64], patch) ?? 0u32)
         } else {
             0u32
         }
@@ -1508,13 +1937,12 @@ priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option
     let .Some(variant) = resolve_variant_from_event(ev) else {
         return .None
     }
-    let nm: str = read_block_state_name(marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z))
-    let is_upper: bool = nm.contains("half=upper")
+    let (ev_f, is_upper, is_mossy, is_gen, is_wl): (Option<Facing>, bool, bool, bool, bool) = read_event_waystone_state(ev)
     let by: i32 = if is_upper { ev.y - 1i32 } else { ev.y }
     if store_find_at_lower(st.store, ev.dim, ev.x, by, ev.z) is .Some(idx2) {
         return .Some(idx2)
     }
-    let facing: Facing = facing_from_state_name(nm) ?? .North
+    let facing: Facing = ev_f ?? .North
     let dim_name: str = resolve_dim_name(ev.dim)
     let id: WaystoneId = create_waystone_id(dim_name, ev.x, by, ev.z)
     let rec: WaystoneRecord = WaystoneRecord {
@@ -1528,9 +1956,9 @@ priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option
         variant
         facing
         is_global: false
-        mossy: nm.contains("mossy=true")
-        generated: nm.contains("generated=true")
-        waterlogged_lower: nm.contains("waterlogged=true")
+        mossy: is_mossy
+        generated: is_gen
+        waterlogged_lower: is_wl
         waterlogged_upper: false
         owner: uuid_nil()
         owner_name: ""
@@ -1540,7 +1968,11 @@ priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option
         turning_speed_r: 2.0f32
         tick_delta: 0u16
     }
+    let was_gen: bool = rec.generated
     let _: bool = store_upsert_waystone(mut st.store, move rec)
+    if was_gen && st.cfg.worldgen.unbreakable_generated_waystones {
+        st.mining_dirty = true
+    }
     mark_dirty(mut st)
     broadcast_waystones(mut st)
     store_find_by_id(st.store, id)
@@ -1587,6 +2019,24 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
             release_state(move lease)
             return
         }
+    }
+
+    // Let vanilla `SimpleWaterloggedBlock` handle water-bucket placement / empty-bucket pickup.
+    if held_h == content.id_hash_full(ITEM_WATER_BUCKET) || held_h == content.id_hash_full(ITEM_BUCKET) {
+        let clicked_nm: str = read_block_state_name(marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z))
+        let is_wl: bool = clicked_nm.contains("waterlogged=true")
+        if (held_h == content.id_hash_full(ITEM_WATER_BUCKET) && !is_wl)
+            || (held_h == content.id_hash_full(ITEM_BUCKET) && is_wl)
+        {
+            release_state(move lease)
+            return
+        }
+    }
+
+    // Keep `mossy` aligned with the live blockstate when `/setblock` edited an existing waystone in place.
+    let ev_sk: u32 = (ev.flags >> EV_STATE_META_SHIFT) & EV_STATE_META_MASK
+    if decode_waystone_state_meta(ev_sk) is .Some(dm_live) {
+        sl[0u64].store.waystones[idx].mossy = dm_live.mossy
     }
 
     // Apply moss with `minecraft:vine`.
@@ -1685,7 +2135,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 }
                 notify_player(mut sl[0u64], ev.player_id, false, "Paid ${disc_amt} ${disc_id} for discovery")
             }
-            notify_player(mut sl[0u64], ev.player_id, false, "[${wname}] has been discovered!")
+            notify_player(mut sl[0u64], ev.player_id, false, "§6[§b${wname}§6] §3has been discovered!")
         }
         let _: bool = player_add_discovered(mut sl[0u64].store.players[pidx], wid)
         mark_dirty(mut sl[0u64])
@@ -1718,13 +2168,16 @@ priv fn handle_bind_item_on_waystone(
     slot: u16,
     kind: FwItemKind,
     ws_idx: u64,
-) needs { marrow.WorldWrite, marrow.Save } {
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let wid: WaystoneId = st.store.waystones[ws_idx].id
-    let wname: str = st.store.waystones[ws_idx].name.clone()
-    let patch: component.ComponentPatch = build_bound_waystone_patch(wid, wname, kind == .VoidTotem)
-    let .Some(mid) = intern_and_publish_patch(mut st, patch) else { return }
+    let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    let base_mid: u32 = if stack_matches_item(cur, item_hash(kind)) { stack_meta_id(cur) } else { 0u32 }
+    let patch: component.ComponentPatch = build_bound_waystone_patch(wid)
+    let .Some(mid) = merge_patch_onto(base_mid, patch) else { return }
     let next: marrow.StackHandle = make_slot_stack(item_hash(kind), 1i64, mid)
-    let _: bool = marrow.WorldWrite.set_player_slot(player_id, slot, next)
+    if marrow.WorldWrite.set_player_slot(player_id, slot, next) {
+        mark_dirty(mut st)
+    }
 }
 
 priv fn handle_scroll_write_on_waystone(
@@ -1740,15 +2193,11 @@ priv fn handle_scroll_write_on_waystone(
     let merged: Vec<WaystoneId> = Vec.new<WaystoneId>()
     let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
     let cur_mid: u32 = stack_meta_id(cur)
-    if cur_mid != 0u32 {
-        if component.ComponentInternTable.lookup_patch(st.meta, cur_mid) is .Some(p) {
-            if read_scroll_patch(p) is .Some(existing) {
-                let i: u64 = 0u64
-                while i < existing.len() && merged.len() < MAX_SCROLL_WAYSTONES {
-                    push_unique_id(mut merged, existing[i])
-                    i += 1u64
-                }
-            }
+    if read_scroll_from_meta(cur_mid) is .Some(existing) {
+        let i: u64 = 0u64
+        while i < existing.len() && merged.len() < MAX_SCROLL_WAYSTONES {
+            push_unique_id(mut merged, existing[i])
+            i += 1u64
         }
     }
     let j: u64 = 0u64
@@ -1757,9 +2206,11 @@ priv fn handle_scroll_write_on_waystone(
         j += 1u64
     }
     let patch: component.ComponentPatch = build_scroll_patch(merged.view_of())
-    let .Some(mid) = intern_and_publish_patch(mut st, patch) else { return }
+    let .Some(mid) = merge_patch_onto(cur_mid, patch) else { return }
     let next: marrow.StackHandle = make_slot_stack(item_hash(.WaystoneScroll), 1i64, mid)
-    let _: bool = marrow.WorldWrite.set_player_slot(player_id, slot, next)
+    if marrow.WorldWrite.set_player_slot(player_id, slot, next) {
+        mark_dirty(mut st)
+    }
 }
 
 priv fn push_unique_id(mut list: Vec<WaystoneId>, id: WaystoneId) {
@@ -1789,23 +2240,14 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let slot: u16 = hand_slot_index(ev.player_id, ev.hand)
     let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
 
-    // Entity interaction (WaystoneDebuggerItem on another player once FW-GAP-10 lands).
-    if (ev.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 {
-        if kind == .WaystoneDebugger {
-            let target_eid: ai.EntityId = marrow.event_target_entity(ev)
-            let target_pid: u32 = (target_eid.bits & 0xFFFF_FFFFu64).to_u32()
-            let tuuid: Uuid128 = resolve_player_uuid(target_pid)
-            if !uuid_is_nil(tuuid) {
-                let tname: str = resolve_player_name(target_pid)
-                let (kc, cd): (u64, i32) = if store_find_player(sl[0u64].store, tuuid) is .Some(tpi) {
-                    (sl[0u64].store.players[tpi].discovered.len(), sl[0u64].store.players[tpi].teleport_cooldown)
-                } else {
-                    (0u64, 0i32)
-                }
-                notify_player(mut sl[0u64], ev.player_id, false, format_debug_player(tname, kc, cd))
-                marrow.Core.cancel_event()
-            }
-        }
+    // Ignore entity-interact (handled in `on_entity_interact`), hold-use sub-events, and container stack clicks.
+    let ignore_mask: u32 = marrow.EV_FLAG_ENTITY_INTERACT
+        | marrow.EV_FLAG_ITEM_FINISH_USE
+        | marrow.EV_FLAG_ITEM_USE_TICK
+        | marrow.EV_FLAG_ITEM_RELEASE_USE
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME
+        | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+    if (ev.flags & ignore_mask) != 0u32 {
         release_state(move lease)
         return
     }
@@ -1854,40 +2296,35 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             }
         },
         .VoidTotem => {
-            // Sneak-use unbinds `VoidTotem` (matches `LocalVoidItem` with `canTeleport = false`).
+            // Sneak-use unbinds `VoidTotem` while preserving sibling components.
             if sneaking {
-                let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.VoidTotem), 1i64, 0u32))
+                let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+                let mid: u32 = if ev.meta_id != 0u32 { ev.meta_id } else { stack_meta_id(cur) }
+                let cleared: u32 = clear_comp_key_from_meta(mid, COMP_KEY_BOUND_WAYSTONE) ?? 0u32
+                let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.VoidTotem), 1i64, cleared))
                 marrow.Core.cancel_event()
             }
         },
         .LocalVoid => {
+            let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+            let mid: u32 = if ev.meta_id != 0u32 { ev.meta_id } else { stack_meta_id(cur) }
             if sneaking {
-                let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.LocalVoid), 1i64, 0u32))
+                let cleared: u32 = clear_comp_key_from_meta(mid, COMP_KEY_BOUND_WAYSTONE) ?? 0u32
+                let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.LocalVoid), 1i64, cleared))
                 marrow.Core.cancel_event()
-            } else {
-                let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
-                let mid: u32 = if ev.meta_id != 0u32 { ev.meta_id } else { stack_meta_id(cur) }
-                let bound: Option<WaystoneId> = if mid != 0u32 {
-                    match component.ComponentInternTable.lookup_patch(sl[0u64].meta, mid) {
-                        .Some(p) => read_bound_waystone_patch(p),
-                        .None => .None,
-                    }
+            } else if read_bound_from_meta(mid) is .Some(tid) {
+                if store_find_by_id(sl[0u64].store, tid) is .None {
+                    // Upstream clears stale binding when target waystone no longer exists.
+                    let cleared: u32 = clear_comp_key_from_meta(mid, COMP_KEY_BOUND_WAYSTONE) ?? 0u32
+                    let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.LocalVoid), 1i64, cleared))
+                    marrow.Core.cancel_event()
                 } else {
-                    .None
-                }
-                if bound is .Some(tid) {
-                    if store_find_by_id(sl[0u64].store, tid) is .None {
-                        // Upstream clears stale binding when target waystone no longer exists.
-                        let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.LocalVoid), 1i64, 0u32))
-                        marrow.Core.cancel_event()
-                    } else {
-                        let take: bool = !sl[0u64].cfg.free_local_void_teleport
-                        if execute_teleport(mut sl[0u64], ev.player_id, tid, .LocalVoid, waystone_id_zero(), take, false) is .Ok(_) {
-                            if !creative && sl[0u64].cfg.consume_local_void_on_use {
-                                let _: bool = shrink_slot_one(ev.player_id, slot)
-                            }
-                            marrow.Core.cancel_event()
+                    let take: bool = !sl[0u64].cfg.free_local_void_teleport
+                    if execute_teleport(mut sl[0u64], ev.player_id, tid, .LocalVoid, waystone_id_zero(), take, false) is .Ok(_) {
+                        if !creative && sl[0u64].cfg.consume_local_void_on_use {
+                            let _: bool = shrink_slot_one(ev.player_id, slot)
                         }
+                        marrow.Core.cancel_event()
                     }
                 }
             }
@@ -1896,26 +2333,19 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             if !uuid_is_nil(uuid) {
                 let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
                 let mid: u32 = if ev.meta_id != 0u32 { ev.meta_id } else { stack_meta_id(cur) }
-                let list_opt: Option<Vec<WaystoneId>> = if mid != 0u32 {
-                    match component.ComponentInternTable.lookup_patch(sl[0u64].meta, mid) {
-                        .Some(p) => read_scroll_patch(p),
-                        .None => .None,
-                    }
-                } else {
-                    .None
-                }
-                if list_opt is .Some(ids) && !ids.is_empty() {
+                if read_scroll_from_meta(mid) is .Some(ids) && !ids.is_empty() {
                     let learned: u64 = learn_waystone_list(mut sl[0u64], ev.player_id, uuid, ids.view_of())
                     if learned > 0u64 {
                         if !creative {
                             let _: bool = shrink_slot_one(ev.player_id, slot)
                         }
-                        let msg: str = if learned == 1u64 { "Learned one new waystone!" } else { "Learned ${learned} new waystones!" }
+                        let msg: str = if learned == 1u64 { "§3Learned one new waystone!" } else { "§3Learned §b${learned} §3new waystones!" }
                         notify_player(mut sl[0u64], ev.player_id, false, msg)
                     } else {
-                        // Upstream clears `WAYSTONES` component when nothing new was learned.
-                        let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.WaystoneScroll), 1i64, 0u32))
-                        notify_player(mut sl[0u64], ev.player_id, false, "No new waystones learned!")
+                        // Upstream clears `WAYSTONES` component when nothing new was learned (preserving siblings).
+                        let cleared: u32 = clear_comp_key_from_meta(mid, COMP_KEY_WAYSTONES) ?? 0u32
+                        let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, make_slot_stack(item_hash(.WaystoneScroll), 1i64, cleared))
+                        notify_player(mut sl[0u64], ev.player_id, false, "§3No new waystones learned!")
                     }
                     marrow.Core.cancel_event()
                 }
@@ -1981,22 +2411,28 @@ priv fn learn_waystone_list(
     learned
 }
 
-/// Combat damage hook: applies `cooldown_ticks_when_hurt` to injured players.
-/// Note: `BYPASSES_INVULNERABILITY` filtering and `Void Totem` lethal-damage intercept
-/// await `FW-GAP-05` (we never waste a Void Totem inside pre-mitigation `hurtServer` HEAD).
+/// Combat damage hook: applies `cooldown_ticks_when_hurt` to injured, non-invulnerable players,
+/// ignoring `DamageTypeTags.BYPASSES_INVULNERABILITY` (matches upstream `PlayerEntityMixin.applyDamage`).
 pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.Save, marrow.Net } {
     let dmg: marrow.CombatEvent = marrow.current_combat_event()
     if !std.f32.is_finite(dmg.amount) || dmg.amount <= 0.0f32 {
+        return
+    }
+    if (dmg.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 {
         return
     }
     let victim_pid: u32 = (dmg.target_id & 0xFFFF_FFFFu64).to_u32()
     if victim_pid == 0u32 {
         return
     }
+    let (alive, _cr, free_mode, vit): (bool, bool, bool, marrow.PlayerVitals) = is_player_alive_and_mode(victim_pid)
+    if !alive || free_mode || (vit.flags & marrow.PLAYER_FLAG_INVULNERABLE) != 0u32 {
+        return
+    }
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     let cd: i32 = sl[0u64].cfg.teleportation_cooldown.cooldown_ticks_when_hurt
-    if cd > 0i32 && (dmg.flags & 1u32) == 0u32 {
+    if cd > 0i32 {
         let uuid: Uuid128 = resolve_player_uuid(victim_pid)
         if !uuid_is_nil(uuid) {
             if store_ensure_player(mut sl[0u64].store, uuid) is .Some(pi) {
@@ -2007,6 +2443,211 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.Save, ma
         }
     }
     release_state(move lease)
+}
+
+/// Living death hook: intercepts `LIVING_DEATH_EV_TOTEM_CHECK` for `Void Totem` (saving from lethal
+/// and void damage) and re-syncs player discovery data on `LIVING_DEATH_EV_RESPAWN`.
+pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(ev) = marrow.WorldRead.living_death_event() else {
+        return
+    }
+    if (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) == 0u32 || ev.player_id == 0u32 {
+        return
+    }
+    if ev.kind == marrow.LIVING_DEATH_EV_TOTEM_CHECK {
+        let .Some(lease) = claim_state() else { return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let bypass: bool = (ev.flags & marrow.LIVING_DEATH_FLAG_BYPASSES_INVULN) != 0u32
+        if try_trigger_void_totem(mut sl[0u64], ev.player_id, bypass) {
+            marrow.Core.cancel_event()
+        }
+        release_state(move lease)
+    } else if ev.kind == marrow.LIVING_DEATH_EV_RESPAWN {
+        let .Some(lease) = claim_state() else { return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        if ev.old_player_id != 0u32 {
+            set_session(mut sl[0u64], ev.old_player_id, .None, waystone_id_zero())
+        }
+        set_session(mut sl[0u64], ev.player_id, .None, waystone_id_zero())
+        let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
+        if !uuid_is_nil(uuid) {
+            send_player_sync(mut sl[0u64], ev.player_id, uuid)
+        }
+        release_state(move lease)
+    } else if ev.kind == marrow.LIVING_DEATH_EV_DEATH {
+        let .Some(lease) = claim_state() else { return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        close_screen_for_player(mut sl[0u64], ev.player_id)
+        release_state(move lease)
+    }
+}
+
+/// Entity interaction hook: handles `WaystoneDebuggerItem.interactLivingEntity` on another `ServerPlayer`.
+pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(ev) = marrow.WorldRead.entity_interact_event() else {
+        return
+    }
+    if ev.kind != marrow.ENTITY_INTERACT_EV_ITEM_LIVING {
+        return
+    }
+    if ev.player_id == 0u32 || ev.item_hash != item_hash(.WaystoneDebugger) {
+        return
+    }
+    if (ev.flags & marrow.ENTITY_INTERACT_FLAG_TARGET_PLAYER) == 0u32 {
+        return
+    }
+    let target_pid: u32 = (ev.target_id.bits & 0xFFFF_FFFFu64).to_u32()
+    let tuuid: Uuid128 = resolve_player_uuid(target_pid)
+    if uuid_is_nil(tuuid) {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let tname: str = resolve_player_name(target_pid)
+    let (kc, cd): (u64, i32) = if store_find_player(sl[0u64].store, tuuid) is .Some(tpi) {
+        (sl[0u64].store.players[tpi].discovered.len(), sl[0u64].store.players[tpi].teleport_cooldown)
+    } else {
+        (0u64, 0i32)
+    }
+    notify_player(mut sl[0u64], ev.player_id, false, format_debug_player(tname, kc, cd))
+    marrow.Core.cancel_event()
+    release_state(move lease)
+}
+
+/// Client item tooltip & dynamic display-name hook (`HOOK_ITEM_TOOLTIP`).
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else {
+        return
+    }
+    let kind_opt: Option<FwItemKind> = item_kind_from_hash(ctx.item_hash)
+    let var_opt: Option<WaystoneVariant> = if kind_opt is .None { variant_from_hash(ctx.item_hash) } else { .None }
+    if (kind_opt is .None) && (var_opt is .None) {
+        return
+    }
+
+    if ctx.kind == marrow.TOOLTIP_KIND_NAME {
+        if kind_opt == .Some(.WaystoneScroll) {
+            let has_ws: bool = match read_scroll_from_meta(ctx.meta_id) {
+                .Some(ids) => !ids.is_empty(),
+                .None => false,
+            }
+            let key: str = if has_ws { "item.fwaystones.waystone_scroll" } else { "item.fwaystones.empty_scroll" }
+            let _: bool = marrow.Ui.tooltip_set_name(key, 0u32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+        }
+        return
+    }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES {
+        return
+    }
+
+    // Sneak-broken waystone block item tooltip.
+    if var_opt is .Some(_v) {
+        if read_waystone_data_from_meta(ctx.meta_id) is .Some(saved) {
+            let tmpl: str = localize_or("fwaystones.waystone_tooltip.name", "§6[§eStored name§6] §3%s")
+            let l1: str = tmpl.replace("%s", saved.name)
+            let glb_lbl: str = localize_or("fwaystones.waystone_tooltip.global", "§6[§eGlobal§6]")
+            let glb_val: str = if saved.is_global {
+                localize_or("fwaystones.waystone_tooltip.global_on", "§3ON")
+            } else {
+                localize_or("fwaystones.waystone_tooltip.global_off", "§3OFF")
+            }
+            let _: bool = marrow.Ui.tooltip_add_line(l1, 0u32, 0u8)
+            let _: bool = marrow.Ui.tooltip_add_line("${glb_lbl} ${glb_val}", 0u32, 0u8)
+        }
+        return
+    }
+
+    let .Some(kind) = kind_opt else { return }
+    match kind {
+        .LocalVoid => {
+            emit_bound_item_tooltip(ctx.meta_id, false)
+        },
+        .VoidTotem => {
+            emit_bound_item_tooltip(ctx.meta_id, true)
+        },
+        .WaystoneScroll => {
+            let ids_opt: Option<Vec<WaystoneId>> = read_scroll_from_meta(ctx.meta_id)
+            let cnt: u64 = match ids_opt {
+                .Some(ids) => ids.len(),
+                .None => 0u64,
+            }
+            if !has_custom_name_meta(ctx.meta_id) {
+                let key: str = if cnt > 0u64 { "item.fwaystones.waystone_scroll" } else { "item.fwaystones.empty_scroll" }
+                let _: bool = marrow.Ui.tooltip_set_name(key, 0u32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+            }
+            if cnt > 0u64 {
+                let tmpl: str = localize_or("fwaystones.scroll.tooltip", "§6Stored waystones: %s")
+                let line: str = tmpl.replace("%s", "§e${cnt}")
+                let _: bool = marrow.Ui.tooltip_add_line(line, 0u32, 0u8)
+            }
+        },
+        .ScrollOfInfiniteKnowledge => {
+            let l1: str = localize_or("fwaystones.scroll.infinite", "§6Discover everything there is to discover")
+            let _: bool = marrow.Ui.tooltip_add_line(l1, 0u32, 0u8)
+            let count: u64 = if claim_state() is .Some(lease) {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+                let c: u64 = sl[0u64].client_waystones.len()
+                release_state(move lease)
+                c
+            } else {
+                0u64
+            }
+            let tmpl: str = localize_or("fwaystones.scroll.infinite_tooltip", "§6Existing waystones: %s")
+            let l2: str = tmpl.replace("%s", "§e${count}")
+            let _: bool = marrow.Ui.tooltip_add_line(l2, 0u32, 0u8)
+        },
+        .WaystoneDebugger => {
+            let tip_i: u8 = if claim_state() is .Some(lease) {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+                let v: u8 = sl[0u64].debugger_tip_idx
+                release_state(move lease)
+                v
+            } else {
+                1u8
+            }
+            let idx: u8 = if tip_i >= 1u8 && tip_i <= 4u8 { tip_i } else { 1u8 }
+            let key: str = "fwaystones.debug.debugger_tooltip${idx}"
+            let _: bool = marrow.Ui.tooltip_add_line(key, 0u32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+        },
+        _ => {},
+    }
+}
+
+priv fn emit_bound_item_tooltip(meta_id: u32, is_totem: bool) needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    let name_opt: Option<str> = match read_bound_from_meta(meta_id) {
+        .Some(wid) => {
+            if claim_state() is .Some(lease) {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+                let found: Option<str> = .None
+                let i: u64 = 0u64
+                while i < sl[0u64].client_waystones.len() {
+                    if waystone_id_eq(sl[0u64].client_waystones[i].id, wid) {
+                        found = .Some(sl[0u64].client_waystones[i].name.clone())
+                        break
+                    }
+                    i += 1u64
+                }
+                release_state(move lease)
+                found
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    match name_opt {
+        .Some(nm) => {
+            let key: str = if is_totem { "fwaystones.void_totem.tooltip" } else { "fwaystones.local_void.tooltip" }
+            let fb: str = if is_totem { "§6Respawn point: %s" } else { "§6Bound to: %s" }
+            let tmpl: str = localize_or(key, fb)
+            let line: str = tmpl.replace("%s", "§e${nm}")
+            let _: bool = marrow.Ui.tooltip_add_line(line, 0u32, 0u8)
+        },
+        .None => {
+            let key: str = if is_totem { "fwaystones.void_totem.empty_tooltip" } else { "fwaystones.local_void.empty_tooltip" }
+            let _: bool = marrow.Ui.tooltip_add_line(key, 0u32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+        },
+    }
 }
 
 /// Handles `/fwaystones` server commands, strictly enforcing `CommandEvent.perm_level`.
@@ -2075,13 +2716,19 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
             let pids: [u32; 128] = [0u32; 128]
             let pn: u32 = marrow.WorldRead.player_list(mut pids)
             let found_pid: u32 = 0u32
-            let i: u64 = 0u64
-            while i < pn.to_u64() && i < 128u64 {
-                if marrow.WorldRead.player_name(pids[i]) == target_name {
-                    found_pid = pids[i]
-                    break
+            if (target_name == "@s" || target_name == "@p") && ce.sender_id != 0u32 {
+                found_pid = ce.sender_id
+            } else if target_name == "@p" && pn > 0u32 {
+                found_pid = pids[0u64]
+            } else {
+                let i: u64 = 0u64
+                while i < pn.to_u64() && i < 128u64 {
+                    if marrow.WorldRead.player_name(pids[i]) == target_name {
+                        found_pid = pids[i]
+                        break
+                    }
+                    i += 1u64
                 }
-                i += 1u64
             }
             if found_pid != 0u32 {
                 let tuuid: Uuid128 = resolve_player_uuid(found_pid)
@@ -2099,6 +2746,8 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         },
         .Reload => {
             sl[0u64].cfg = load_config()
+            apply_mining_overrides(mut sl[0u64])
+            register_village_worldgen(mut sl[0u64])
             let pids: [u32; 128] = [0u32; 128]
             let pn: u32 = marrow.WorldRead.player_list(mut pids)
             let i: u64 = 0u64
@@ -2203,9 +2852,6 @@ priv fn handle_c2s_packet(
                 sync_cleared_owners(mut st, one)
             }
             if forgot || owner_cleared {
-                let pdim: i32 = marrow.WorldRead.player_dim(sender_id)
-                let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(sender_id)
-                play_world_sound(SND_ANVIL_BREAK, pdim, ppos.x, ppos.y, ppos.z)
                 mark_dirty(mut st)
                 send_player_sync(mut st, sender_id, uuid)
             }
@@ -2328,9 +2974,9 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
             .OpenScreen { kind, waystone_id, can_edit, can_toggle_global } => {
                 apply_client_open_screen(mut sl[0u64], kind, waystone_id, can_edit, can_toggle_global)
             },
-            .VoidRevive => {
+            .VoidRevive { meta_id } => {
                 sl[0u64].void_revive_count += 1u32
-                // `LocalPlayer.displayItemActivation` + `TOTEM_OF_UNDYING` tracking emitter await FW-GAP-05.
+                let _: bool = marrow.Ui.display_item_activation(item_hash(.VoidTotem), meta_id)
             },
             .Notify { overlay, text } => {
                 let _ov: bool = overlay
@@ -2486,6 +3132,8 @@ pub struct LiveSnapshot {
     pub last_deny: Option<TeleportDeny>
     /// Number of `VoidRevive` S2C events seen.
     pub void_revive_count: u32
+    /// Number of village jigsaw pool entries registered in the current world.
+    pub jigsaw_added_count: u32
 }
 
 /// Returns a `LiveSnapshot` of the active `LiveState`.
@@ -2500,6 +3148,7 @@ pub fn live_snapshot() -> LiveSnapshot needs { marrow.Core } {
             last_notice: ""
             last_deny: .None
             void_revive_count: 0u32
+            jigsaw_added_count: 0u32
         }
     }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
@@ -2512,6 +3161,7 @@ pub fn live_snapshot() -> LiveSnapshot needs { marrow.Core } {
         last_notice: sl[0u64].last_notice.text.clone()
         last_deny: sl[0u64].last_deny
         void_revive_count: sl[0u64].void_revive_count
+        jigsaw_added_count: sl[0u64].jigsaw_added_count
     }
     release_state(move lease)
     snap
@@ -2541,7 +3191,7 @@ pub fn live_player_data(uuid: Uuid128) -> Option<PlayerWaystoneData> needs { mar
     out
 }
 
-/// Invokes `try_trigger_void_totem` against the active `LiveState` (for `SimHost` tests until `FW-GAP-05` lands).
+/// Invokes `try_trigger_void_totem` directly against the active `LiveState` (for unit tests).
 pub fn live_try_void_totem(
     player_id: u32,
     bypasses_invuln: bool,

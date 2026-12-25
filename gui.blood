@@ -396,7 +396,16 @@ priv fn icon_button(
         if dark { 0x1B1E22FFu32 } else { 0x4D463BFFu32 }
     }
     draw_bevel_btn_bg(r.x, r.y, r.w, r.h, fill, tl, br, outline)
+    if inter.clicked && enabled {
+        play_ui_sound(SND_UI_CLICK)
+    }
     inter
+}
+
+/// Plays a non-attenuated client-side UI sound event via `marrow.Ui.play_client_sound`.
+pub fn play_ui_sound(id: str) needs { marrow.Ui } {
+    let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let _: bool = marrow.Ui.play_client_sound(sound_hash(id), marrow.SOUND_SOURCE_UI, 1.0f32, 1.0f32, true, zero)
 }
 
 /// Renders the active `fwaystones` screen (if any) and returns the triggered `GuiAction`.
@@ -668,6 +677,7 @@ pub fn draw_waystone_gui(
                 }
                 draw_x_icon(fg_r.x + 2.0f32, fg_r.y + 2.0f32, xcol)
                 if fg_i.clicked && !is_glb {
+                    play_ui_sound(SND_ANVIL_BREAK)
                     if ui_st.scroll_row > 0u64 && ui_st.scroll_row + GUI_VISIBLE_ROWS >= total {
                         ui_st.scroll_row -= 1u64
                     }
@@ -722,6 +732,7 @@ pub fn draw_waystone_gui(
                 marrow.Ui.pop_clip()
 
                 if row_i.clicked && !is_cur {
+                    play_ui_sound(SND_UI_CLICK)
                     action = .Teleport { target: wid, source: tp_source }
                 }
                 if row_i.hovered {
@@ -785,7 +796,9 @@ pub fn draw_waystone_gui(
 
         // Footer: status message (if active) or `Displayed waystones: N`.
         if ui_st.status_ticks > 0u16 && !ui_st.status_text.is_empty() {
+            marrow.Ui.push_clip(marrow.rect(px + 8.0f32, py + 162.0f32, panel.w - 16.0f32, 14.0f32))
             kit_vanilla.mc_label_styled_sdk("fwaystones.status", ui_st.status_text, px + 10.0f32, py + 164.0f32, 1.0f32, 0xFF5555FFu32, true)
+            marrow.Ui.pop_clip()
         } else {
             let foot: str = "Displayed waystones: ${total}"
             let foot_col: u32 = if is_dark { 0xB8C0CCFFu32 } else { 0x242424FFu32 }
@@ -858,6 +871,7 @@ priv fn draw_config_page(
         py + 31.0f32,
     )
     if vd_next != prefs.view_discovered {
+        play_ui_sound(SND_UI_CLICK)
         let np: PlayerPrefs = prefs
         np.view_discovered = vd_next
         action = .SyncPrefs { prefs: np }
@@ -873,6 +887,7 @@ priv fn draw_config_page(
         py + 49.0f32,
     )
     if vg_next != prefs.view_global {
+        play_ui_sound(SND_UI_CLICK)
         let np: PlayerPrefs = prefs
         np.view_global = vg_next
         action = .SyncPrefs { prefs: np }
@@ -887,6 +902,7 @@ priv fn draw_config_page(
         let glb_lbl: str = if ws.is_global { "Global: ON" } else { "Global: OFF" }
         let glb_r: marrow.Rect = marrow.rect(px + 10.0f32, py + 78.0f32, 84.0f32, 18.0f32)
         if kit_vanilla.mc_button_sdk(th, "fwaystones.btn_global", glb_lbl, ui_st.can_toggle_global, glb_r) {
+            play_ui_sound(SND_UI_CLICK)
             action = .ToggleGlobal { id: ws.id }
         }
         if marrow.Ui.hit_test(glb_r) {
@@ -897,6 +913,7 @@ priv fn draw_config_page(
     if ui_st.can_edit && !uuid_is_nil(ws.owner) {
         let rev_r: marrow.Rect = marrow.rect(px + 100.0f32, py + 78.0f32, 86.0f32, 18.0f32)
         if kit_vanilla.mc_button_sdk(th, "fwaystones.btn_revoke", "Revoke Owner", true, rev_r) {
+            play_ui_sound(SND_UI_CLICK)
             action = .RemoveOwner { id: ws.id }
         }
         if marrow.Ui.hit_test(rev_r) {

@@ -106,6 +106,7 @@ priv fn place_ws(
         x
         y
         z
+        flags: if meta_id != 0u32 { EV_FLAG_ITEM_META } else { 0u32 }
         block_state_id: sid
         block_hash: variant_hash(v)
         meta_id
@@ -217,7 +218,7 @@ test "sim_2block_place_break_both_halves_sneak_preserve_and_permissions" {
         marrow.sim_set_vanilla_drops_suppressed(sim, false)
         marrow.sim_set_event_context(sim, marrow.EventContext {
             player_id: 1u32, dim: 0i32, x: 4i32, y: 65i32, z: 4i32,
-            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            flags: marrow.EV_FLAG_CAN_HARVEST,
             ..marrow.event_context_empty()
         })
         on_block_break()
@@ -248,7 +249,7 @@ test "sim_2block_place_break_both_halves_sneak_preserve_and_permissions" {
         let _id3: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 4i32, 64i32, 4i32, 0u32)
         marrow.sim_set_event_context(sim, marrow.EventContext {
             player_id: 1u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
-            flags: EV_FLAG_CREATIVE | EV_FLAG_CAN_HARVEST_PENDING,
+            flags: EV_FLAG_CREATIVE | marrow.EV_FLAG_CAN_HARVEST,
             ..marrow.event_context_empty()
         })
         on_block_break()
@@ -267,7 +268,7 @@ test "sim_2block_place_break_both_halves_sneak_preserve_and_permissions" {
         marrow.sim_set_event_cancelled(sim, false)
         marrow.sim_set_event_context(sim, marrow.EventContext {
             player_id: 2u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
-            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            flags: marrow.EV_FLAG_CAN_HARVEST,
             ..marrow.event_context_empty()
         })
         on_block_break()
@@ -281,7 +282,7 @@ test "sim_2block_place_break_both_halves_sneak_preserve_and_permissions" {
         marrow.sim_set_event_cancelled(sim, false)
         marrow.sim_set_event_context(sim, marrow.EventContext {
             player_id: 1u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
-            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            flags: marrow.EV_FLAG_CAN_HARVEST,
             ..marrow.event_context_empty()
         })
         on_block_break()
@@ -293,15 +294,14 @@ test "sim_2block_place_break_both_halves_sneak_preserve_and_permissions" {
         marrow.sim_set_event_cancelled(sim, false)
         marrow.sim_set_event_context(sim, marrow.EventContext {
             player_id: 1u32, dim: 0i32, x: 4i32, y: 64i32, z: 4i32,
-            flags: EV_FLAG_SNEAKING | EV_FLAG_CAN_HARVEST_PENDING,
+            flags: EV_FLAG_SNEAKING | marrow.EV_FLAG_CAN_HARVEST,
             ..marrow.event_context_empty()
         })
         on_block_break()
         assert !marrow.sim_event_cancelled(sim)
         assert dropped_total_matching(sim, variant_hash(.Stone)) == 1i64
         let saved_mid: u32 = last_dropped_meta(sim)
-        assert saved_mid >= component.BLOOD_META_ID_MIN
-        assert marrow.sim_has_interned_component(sim, saved_mid)
+        assert saved_mid != marrow.META_ID_EMPTY && saved_mid != marrow.META_ID_INVALID
         // Breaking the backing block also closed the open screen.
         assert live_snapshot().screen == .None
 
@@ -368,7 +368,7 @@ test "sim_mossy_vine_shears_and_discover_with_item" {
         // Break mossy waystone -> 1 waystone + 1 vine.
         marrow.sim_set_event_context(sim, marrow.EventContext {
             player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
-            flags: EV_FLAG_CAN_HARVEST_PENDING,
+            flags: marrow.EV_FLAG_CAN_HARVEST,
             ..marrow.event_context_empty()
         })
         on_block_break()
@@ -424,11 +424,14 @@ test "sim_teleport_costs_cross_dim_safe_landing_cooldown_and_payments" {
         marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "EXPERIENCE")
         marrow.Save.cfg_set("fwaystones.teleportation_cost.base_cost", "5")
         on_config_reload()
-        let xp_b: i32 = marrow.WorldRead.player_xp(1u32).2
+        let (lb, pb, _tb): (i32, f32, i32) = marrow.WorldRead.player_xp(1u32)
+        let xp_b: i64 = total_xp_points(lb, pb)
+        assert xp_b == 16i64
         push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_b })
         on_net_c2s()
         assert live_snapshot().last_deny is .None
-        assert marrow.WorldRead.player_xp(1u32).2 == xp_b - 5i32
+        let (la, pa, _ta): (i32, f32, i32) = marrow.WorldRead.player_xp(1u32)
+        assert total_xp_points(la, pa) == xp_b - 5i64
         let p_safe: marrow.Vec3d = marrow.WorldRead.player_pos(1u32)
         assert !(std.f64.abs(p_safe.x - 0.5f64) < 0.1f64 && std.f64.abs(p_safe.z - (-0.5f64)) < 0.1f64)
 
@@ -453,14 +456,30 @@ test "sim_teleport_costs_cross_dim_safe_landing_cooldown_and_payments" {
         assert live_snapshot().last_deny == .Some(.UnsafeLanding)
         assert marrow.WorldRead.player_xp(1u32).2 == xp_pre_entomb
 
-        // 4. CostType.HUNGER fails closed (FW-GAP-04).
+        // 4. CostType.HUNGER: deducts 4 * amount exhaustion (2 -> +8.0), denies when too hungry!
         marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "HUNGER")
         marrow.Save.cfg_set("fwaystones.teleportation_cost.base_cost", "2")
         on_config_reload()
+        marrow.sim_set_player_exhaustion(sim, 1u32, .Some(1.0f32))
         push_c2s(sim, 1u32, .Teleport { target: id_n, source: .Waystone, source_id: id_a })
         on_net_c2s()
-        assert live_snapshot().last_deny == .Some(.CostDeductionUnavailable)
-        assert marrow.WorldRead.player_dim(1u32) == 0i32
+        assert live_snapshot().last_deny is .None
+        assert marrow.WorldRead.player_dim(1u32) == -1i32
+        let ex_after: f32 = marrow.WorldRead.player_exhaustion(1u32) ?? 0.0f32
+        assert std.f32.abs(ex_after - 9.0f32) < 0.01f32
+        // Return to A for step 5, then test low-hunger denial (food=6, sat=0 <= 10).
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(marrow.PlayerVitals {
+            health: 20.0f32, max_health: 20.0f32, food: 6u32, saturation: 0.0f32,
+            game_mode: marrow.GAME_MODE_SURVIVAL, ..marrow.player_vitals_empty()
+        }))
+        push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_n })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.InsufficientHunger)
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(marrow.PlayerVitals {
+            health: 20.0f32, max_health: 20.0f32, food: 20u32, saturation: 5.0f32,
+            game_mode: marrow.GAME_MODE_SURVIVAL, ..marrow.player_vitals_empty()
+        }))
+        assert marrow.WorldWrite.player_teleport(1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 1.5f64 }, 0.0f32, 0.0f32)
 
         // 5. Cross-dimension teleport with CostType.ITEM + multiplier 2 (base 2 * 2 = 4 pearls) + cooldown 5 ticks!
         marrow.Save.cfg_set("fwaystones.teleportation_cost.cost_type", "ITEM")
@@ -508,12 +527,26 @@ test "sim_teleport_costs_cross_dim_safe_landing_cooldown_and_payments" {
         on_net_c2s()
         assert live_snapshot().last_deny == .Some(.BlacklistedSource)
 
+        // BYPASSES_INVULN damage must NOT trigger cooldown_ticks_when_hurt!
         marrow.sim_set_combat_info(sim, marrow.CombatEventInfo {
             attacker_id: 0u64
             target_id: live_player_entity_id(1u32).bits
             weapon_hash: 0u64
             damage_in: 3.0f32
-            flags: 0u32
+            flags: marrow.COMBAT_FLAG_BYPASSES_INVULN
+        })
+        on_combat_damage()
+        push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_n })
+        on_net_c2s()
+        assert live_snapshot().last_deny == .Some(.BlacklistedSource)
+
+        // Normal DIRECT damage MUST trigger cooldown_ticks_when_hurt (bit 0 != BYPASSES_INVULN)!
+        marrow.sim_set_combat_info(sim, marrow.CombatEventInfo {
+            attacker_id: 0u64
+            target_id: live_player_entity_id(1u32).bits
+            weapon_hash: 0u64
+            damage_in: 3.0f32
+            flags: marrow.COMBAT_FLAG_DIRECT
         })
         on_combat_damage()
         push_c2s(sim, 1u32, .Teleport { target: id_a, source: .Waystone, source_id: id_n })
@@ -634,7 +667,7 @@ test "sim_all_seven_items_and_void_totem" {
         assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(item_hash(.WaystoneScroll), 1i64, 0u32))
         interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, item_hash(.WaystoneScroll), 0u32)
         let scroll_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
-        assert stack_meta_id(scroll_sh) >= component.BLOOD_META_ID_MIN
+        assert stack_meta_id(scroll_sh) != 0u32 && stack_meta_id(scroll_sh) != marrow.META_ID_INVALID
         assert marrow.WorldWrite.set_player_slot(2u32, 0u16, scroll_sh)
         marrow.sim_set_event_context(sim, marrow.EventContext {
             player_id: 2u32, face: 255u8, item_hash: item_hash(.WaystoneScroll),
@@ -699,7 +732,25 @@ test "sim_all_seven_items_and_void_totem" {
         })
         on_block_interact()
         assert stack_meta_id(marrow.WorldRead.player_slot_get(1u32, PLAYER_OFFHAND_SLOT)) != 0u32
-        assert live_try_void_totem(1u32, true)
+        // Fire real HOOK_LIVING_DEATH (TOTEM_CHECK) with BYPASSES_INVULN (void damage)!
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_living_death_event(sim, .Some(marrow.LivingDeathEvent {
+            kind: marrow.LIVING_DEATH_EV_TOTEM_CHECK
+            flags: marrow.LIVING_DEATH_FLAG_IS_PLAYER | marrow.LIVING_DEATH_FLAG_BYPASSES_INVULN
+            dim: 0i32
+            from_dim: 0i32
+            player_id: 1u32
+            old_player_id: 0u32
+            entity_id: live_player_entity_id(1u32)
+            attacker_id: ai.ENTITY_NULL
+            direct_id: ai.ENTITY_NULL
+            damage_type_hash: content.id_hash_full("minecraft:out_of_world")
+            entity_type_hash: content.id_hash_full("minecraft:player")
+            pos: marrow.Vec3d { x: 40.5f64, y: -70.0f64, z: 0.5f64 }
+        }))
+        on_living_death()
+        marrow.sim_set_living_death_event(sim, .None)
+        assert marrow.sim_event_cancelled(sim)
         assert count_inv(1u32, item_hash(.VoidTotem)) == 0i64
         assert std.f64.abs(marrow.WorldRead.player_pos(1u32).x - 0.5f64) < 0.1f64
 
@@ -715,15 +766,24 @@ test "sim_all_seven_items_and_void_totem" {
         assert cpd.discovered.len() == 2u64
         assert count_inv(3u32, item_hash(.ScrollOfInfiniteKnowledge)) == 1i64
 
-        // Debugger on player Bob via EV_FLAG_ENTITY_INTERACT.
-        marrow.sim_set_event_context(sim, marrow.EventContext {
-            player_id: 3u32,
-            flags: marrow.EV_FLAG_ENTITY_INTERACT,
-            block_hash: live_player_entity_id(2u32).bits,
-            item_hash: item_hash(.WaystoneDebugger),
-            ..marrow.event_context_empty()
-        })
-        on_item_action()
+        // Debugger on player Bob via HOOK_ENTITY_INTERACT (ENTITY_INTERACT_EV_ITEM_LIVING).
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_interact_event(sim, .Some(marrow.EntityInteractEvent {
+            kind: marrow.ENTITY_INTERACT_EV_ITEM_LIVING
+            hand: 0u8
+            flags: marrow.ENTITY_INTERACT_FLAG_TARGET_PLAYER | marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING
+            dim: 0i32
+            player_id: 3u32
+            target_id: live_player_entity_id(2u32)
+            target_type_hash: content.id_hash_full("minecraft:player")
+            item_hash: item_hash(.WaystoneDebugger)
+            item_meta_id: 0u32
+            item_count: 1i32
+            hit_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        }))
+        on_entity_interact()
+        marrow.sim_set_entity_interact_event(sim, .None)
+        assert marrow.sim_event_cancelled(sim)
         assert live_snapshot().last_notice.contains("Bob")
 
         on_shutdown()
@@ -751,7 +811,7 @@ test "sim_commands_gui_escape_save_reload_and_no_ghost_screen" {
         assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(item_hash(.LocalVoid), 1i64, 0u32))
         interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, item_hash(.LocalVoid), 0u32)
         let lv_mid: u32 = stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16))
-        assert lv_mid >= component.BLOOD_META_ID_MIN
+        assert lv_mid != 0u32 && lv_mid != marrow.META_ID_INVALID
 
         // Switch to empty hand (move bound LocalVoid to slot 1) so right-click opens the GUI instead of re-binding.
         let bound_lv: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
@@ -793,19 +853,21 @@ test "sim_commands_gui_escape_save_reload_and_no_ghost_screen" {
         interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
         assert live_snapshot().screen == .Waystone
         on_world_save()
-        marrow.sim_clear_interned_components(sim)
-        assert !marrow.sim_has_interned_component(sim, lv_mid)
         on_world_load()
         assert live_snapshot().screen == .None
         assert live_snapshot().waystone_count == 2u64
-        assert marrow.sim_has_interned_component(sim, lv_mid)
+        assert live_snapshot().jigsaw_added_count == 5u32
+        // Bound LocalVoid still reads cleanly via WorldRead.component_read!
+        let lv_buf: [u8; 32] = [0u8; 32]
+        assert marrow.WorldRead.component_read(lv_mid, component.component_key_hash(COMP_KEY_BOUND_WAYSTONE), mut lv_buf) == 32i64
 
-        // S2C VoidRevive + OpenScreen + CloseScreen handling.
-        if encode_s2c(.VoidRevive) is .Some(vr) {
+        // S2C VoidRevive triggers Ui.display_item_activation!
+        if encode_s2c(.VoidRevive { meta_id: lv_mid }) is .Some(vr) {
             marrow.sim_push_packet(sim, marrow.channel_hash(NET_CHANNEL_S2C), 0u32, vr.view_of())
         }
         on_net_s2c()
         assert live_snapshot().void_revive_count == 1u32
+        assert marrow.sim_item_activations(sim).len() == 1u64
 
         // Commands: perm_level enforcement!
         marrow.sim_set_event_cancelled(sim, false)
@@ -936,6 +998,208 @@ test "sim_randomized_item_cost_conservation" {
             assert in_inv + in_a + in_b + in_drops == initial
             step += 1u64
         }
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_new_sdk_op_perm_tooltips_mcp1_merge_mining_particles_and_messages" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        build_floor(sim, 0i32, 16i32, 64i32, 0i32)
+        let _u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        let _u2: Uuid128 = add_survival_player(sim, 2u32, "OpBob", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        marrow.sim_set_player_perm_level(sim, 2u32, 2u8)
+
+        let id_a: WaystoneId = place_ws(sim, 1u32, .Stone, .North, 0i32, 0i32, 64i32, 0i32, 0u32)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+
+        // 1. send_player_message emitted discovery message + activation enchant particles spawned!
+        let msgs: Vec<marrow.SimPlayerMessage> = marrow.sim_player_messages(sim)
+        assert !msgs.is_empty()
+        assert !marrow.sim_spawned_particles(sim).is_empty()
+
+        // 2. OP (perm_level 2) can rename Alice's waystone and toggle global when config is OP!
+        marrow.Save.cfg_set("fwaystones.global_mode_toggle_permission_levels", "OP")
+        marrow.Save.cfg_set("fwaystones.waystone_block_hardness", "8.0")
+        marrow.Save.cfg_set("fwaystones.waystone_block_required_mining_level", "2")
+        marrow.Save.cfg_set("fwaystones.permission_level_for_breaking_waystones", "OP")
+        marrow.Save.cfg_set("fwaystones.worldgen.unbreakable_generated_waystones", "true")
+        on_config_reload()
+        live_set_generated_for_test(0i32, 0i32, 64i32, 0i32, true)
+        on_server_tick()
+
+        // Mining overrides applied for block type and generated pos (both halves!).
+        let .Some(bm) = marrow.sim_get_block_mining(sim, variant_hash(.Stone)) else { assert false; return }
+        assert bm.value == 8.0f32 && bm.min_tool_tier == 2u8 && bm.min_perm_level == 2u8
+        let .Some(pm0) = marrow.sim_get_pos_mining(sim, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        let .Some(pm1) = marrow.sim_get_pos_mining(sim, 0i32, 0i32, 65i32, 0i32) else { assert false; return }
+        assert pm0.value == 0.0f32 && pm1.value == 0.0f32
+
+        // Non-OP owner Alice cannot toggle global under OP mode; OpBob can!
+        push_c2s(sim, 1u32, .ToggleGlobal { id: id_a })
+        on_net_c2s()
+        let .Some(w0) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert !w0.is_global
+        push_c2s(sim, 2u32, .ToggleGlobal { id: id_a })
+        push_c2s(sim, 2u32, .Rename { id: id_a, name: "Starport" })
+        on_net_c2s()
+        let .Some(w1) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert w1.is_global && w1.name == "Starport"
+
+        // 3. Lossless MCP1 sibling preservation: LocalVoid with custom_name keeps it across bind AND unbind!
+        let base_p: component.ComponentPatch = component.ComponentPatch.new()
+        let cname_b: Vec<u8> = std.bytes.of_str("My Orb")
+        component.ComponentPatch.set_key(mut base_p, component.KEY_CUSTOM_NAME, cname_b.view_of())
+        let base_raw: Vec<u8> = component.encode_patch(base_p)
+        let named_mid: u32 = marrow.WorldWrite.component_merge(0u32, base_raw.view_of())
+        assert named_mid != 0u32 && named_mid != marrow.META_ID_INVALID
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(item_hash(.LocalVoid), 1i64, named_mid))
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, item_hash(.LocalVoid), 0u32)
+        let bound_mid: u32 = stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let nb: [u8; 32] = [0u8; 32]
+        assert marrow.WorldRead.component_read(bound_mid, component.component_key_hash(component.KEY_CUSTOM_NAME), mut nb) == 6i64
+
+        // 4. HOOK_ITEM_TOOLTIP: bound LocalVoid shows live renamed "Starport", unbound shows empty_tooltip,
+        //    WaystoneScroll switches name Empty Scroll <-> Waystone Scroll, Infinite Scroll shows count 1!
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut s, .Some(marrow.TooltipContext {
+                item_hash: item_hash(.LocalVoid), meta_id: bound_mid, count: 1u32, flags: 0u32,
+                container_id: -1i32, slot_index: -1i32, slot_x: 0i32, slot_y: 0i32, slot_w: 0i32, slot_h: 0i32,
+                mouse_x: 0i32, mouse_y: 0i32, kind: marrow.TOOLTIP_KIND_LINES, pad0: 0u8, pad1: 0u16
+            }))
+        })
+        on_item_tooltip()
+        let has_star: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            s.tooltip.lines.len() == 1u64 && s.tooltip.lines[0u64].text.contains("Starport")
+        })
+        assert has_star
+
+        // Empty scroll -> item.fwaystones.empty_scroll
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut s, .Some(marrow.TooltipContext {
+                item_hash: item_hash(.WaystoneScroll), meta_id: 0u32, count: 1u32, flags: 0u32,
+                container_id: -1i32, slot_index: -1i32, slot_x: 0i32, slot_y: 0i32, slot_w: 0i32, slot_h: 0i32,
+                mouse_x: 0i32, mouse_y: 0i32, kind: marrow.TOOLTIP_KIND_NAME, pad0: 0u8, pad1: 0u16
+            }))
+        })
+        on_item_tooltip()
+        let is_empty_nm: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            match s.tooltip.override_name {
+                .Some(l) => l.text == "item.fwaystones.empty_scroll",
+                .None => false,
+            }
+        })
+        assert is_empty_nm
+
+        // Unbind LocalVoid -> custom_name STILL preserved, bound_waystone gone!
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, face: 255u8, flags: EV_FLAG_SNEAKING, item_hash: item_hash(.LocalVoid),
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        let unbound_mid: u32 = stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert marrow.WorldRead.component_read(unbound_mid, component.component_key_hash(component.KEY_CUSTOM_NAME), mut nb) == 6i64
+        assert marrow.WorldRead.component_read(unbound_mid, component.component_key_hash(COMP_KEY_BOUND_WAYSTONE), mut nb) == -1i64
+
+        // 5. Unregistered generated mossy 2-block-tall waystone (like a village NBT):
+        //    blocked when unbreakable_generated_waystones=true; breaks both halves with 1 waystone + 1 vine when false!
+        let gl_nm: str = format_waystone_state_name(.Stone, .North, false, false, true, true, false)
+        let gu_nm: str = format_waystone_state_name(.Stone, .North, true, false, true, true, false)
+        let gl_id: u32 = marrow.WorldRead.block_state_id(gl_nm) ?? 0u32
+        let gu_id: u32 = marrow.WorldRead.block_state_id(gu_nm) ?? 0u32
+        marrow.WorldWrite.set_block(0i32, 16i32, 64i32, 0i32, gl_id)
+        marrow.WorldWrite.set_block(0i32, 16i32, 65i32, 0i32, gu_id)
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 2u32, dim: 0i32, x: 16i32, y: 65i32, z: 0i32,
+            block_state_id: gu_id, block_hash: variant_hash(.Stone), flags: marrow.EV_FLAG_CAN_HARVEST,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert marrow.sim_event_cancelled(sim)
+
+        marrow.Save.cfg_set("fwaystones.worldgen.unbreakable_generated_waystones", "false")
+        marrow.Save.cfg_set("fwaystones.waystone_block_required_mining_level", "1")
+        on_config_reload()
+        clear_drops(sim)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_block_break()
+        assert !marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(0i32, 16i32, 64i32, 0i32) == 0u32
+        assert dropped_total_matching(sim, variant_hash(.Stone)) == 1i64
+        assert dropped_total_matching(sim, content.id_hash_full(ITEM_VINE)) == 1i64
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_non_player_place_state_meta_no_cascade_and_item_meta_guard" {
+    let sim = marrow.sim_new()
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        let _u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+
+        // 1. Non-player upper-half placement with wire_def_id=1 and packed state_meta_12 must be ignored.
+        let sk_up: u32 = waystone_msh2_state_key(.West, false, true, false, true).to_u32()
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 0u32, dim: 0i32, x: 4i32, y: 65i32, z: 0i32,
+            flags: sk_up << EV_STATE_META_SHIFT,
+            block_state_id: 1u32,
+            block_hash: variant_hash(.Stone),
+            meta_id: sk_up,
+            ..marrow.event_context_empty()
+        })
+        on_block_place()
+        assert live_snapshot().waystone_count == 0u64
+        assert marrow.WorldRead.get_block(0i32, 4i32, 66i32, 0i32) == 0u32
+
+        // 2. Non-player lower-half placement (e.g. village NBT / /setblock) preserves facing/mossy/generated
+        //    and does NOT write y+1 or overwrite the placed blockstate.
+        let sk_lo: u32 = waystone_msh2_state_key(.West, false, false, true, true).to_u32()
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 0u32, dim: 0i32, x: 4i32, y: 64i32, z: 0i32,
+            flags: sk_lo << EV_STATE_META_SHIFT,
+            block_state_id: 1u32,
+            block_hash: variant_hash(.Stone),
+            meta_id: sk_lo,
+            ..marrow.event_context_empty()
+        })
+        on_block_place()
+        assert live_snapshot().waystone_count == 1u64
+        assert marrow.WorldRead.get_block(0i32, 4i32, 65i32, 0i32) == 0u32
+        let .Some(gw) = live_waystone_at(0i32, 4i32, 64i32, 0i32) else { assert false; return }
+        assert gw.facing == .West && gw.mossy && gw.generated
+
+        // 3. Player placement where ev.meta_id happens to equal a saved waystone's meta_id
+        //    WITHOUT EV_FLAG_ITEM_META must NOT restore that saved waystone's name.
+        let saved_rec: WaystoneRecord = clone_waystone(gw)
+        saved_rec.name = "ShouldNotLeak"
+        let sp: component.ComponentPatch = build_waystone_item_patch(saved_rec)
+        let sp_raw: Vec<u8> = component.encode_patch(sp)
+        let leak_mid: u32 = marrow.WorldWrite.component_merge(0u32, sp_raw.view_of())
+        let sk_n: u32 = waystone_msh2_state_key(.North, false, false, false, false).to_u32()
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            flags: sk_n << EV_STATE_META_SHIFT,
+            block_state_id: 1u32,
+            block_hash: variant_hash(.Stone),
+            meta_id: leak_mid,
+            ..marrow.event_context_empty()
+        })
+        on_block_place()
+        let .Some(pw) = live_waystone_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert pw.name != "ShouldNotLeak"
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) != 0u32
 
         on_shutdown()
     }
