@@ -80,6 +80,8 @@ pub struct LiveState {
     pub jigsaw_added_count: u32
     /// Deferred in-world item drops awaiting retry on `on_server_tick` (persisted under `SAVE_KEY_PENDING_DROPS`).
     pub pending_drops: Vec<PendingDrop>
+    /// Lazily allocated, reused S2C receive scratch buffer (avoids 60 KB allocation per `on_net_s2c`).
+    pub s2c_buf: Vec<u8>
 }
 
 /// Creates a fresh default `LiveState`.
@@ -104,6 +106,7 @@ pub fn LiveState.new() -> LiveState {
         debugger_tip_idx: 1u8
         jigsaw_added_count: 0u32
         pending_drops: Vec.new<PendingDrop>()
+        s2c_buf: Vec.new<u8>()
     }
 }
 
@@ -291,8 +294,15 @@ priv fn read_event_waystone_state(ev: marrow.EventContext) -> (Option<Facing>, b
 /// Writes the canonical 6-property blockstate for `w`'s lower and upper halves,
 /// preserving live bucket-toggled `waterlogged` values when already placed.
 priv fn sync_waystone_blockstates(w: WaystoneRecord, place_upper: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let _: u32 = sync_waystone_blockstates_count(w, place_upper)
+}
+
+/// Writes any differing canonical 6-property blockstate half for `w` and returns the write count (`0..=2`).
+priv fn sync_waystone_blockstates_count(w: WaystoneRecord, place_upper: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let writes: u32 = 0u32
     let active: bool = waystone_is_active(w)
-    let cur_low_nm: str = read_block_state_name(marrow.WorldRead.get_block(w.dim, w.x, w.y, w.z))
+    let cur_low_id: u32 = marrow.WorldRead.get_block(w.dim, w.x, w.y, w.z)
+    let cur_low_nm: str = read_block_state_name(cur_low_id)
     let wl_low: bool = if variant_from_state_name(cur_low_nm).is_some() {
         cur_low_nm.contains("waterlogged=true")
     } else {
@@ -300,10 +310,14 @@ priv fn sync_waystone_blockstates(w: WaystoneRecord, place_upper: bool) needs { 
     }
     let low_full: str = format_waystone_state_name(w.variant, w.facing, false, active, w.mossy, w.generated, wl_low)
     if marrow.WorldRead.block_state_id(low_full) is .Some(lid) {
-        marrow.WorldWrite.set_block(w.dim, w.x, w.y, w.z, lid)
+        if lid != cur_low_id {
+            marrow.WorldWrite.set_block(w.dim, w.x, w.y, w.z, lid)
+            writes += 1u32
+        }
     }
     if place_upper {
-        let cur_hi_nm: str = read_block_state_name(marrow.WorldRead.get_block(w.dim, w.x, w.y + 1i32, w.z))
+        let cur_hi_id: u32 = marrow.WorldRead.get_block(w.dim, w.x, w.y + 1i32, w.z)
+        let cur_hi_nm: str = read_block_state_name(cur_hi_id)
         let wl_hi: bool = if variant_from_state_name(cur_hi_nm).is_some() {
             cur_hi_nm.contains("waterlogged=true")
         } else {
@@ -311,9 +325,13 @@ priv fn sync_waystone_blockstates(w: WaystoneRecord, place_upper: bool) needs { 
         }
         let hi_full: str = format_waystone_state_name(w.variant, w.facing, true, active, w.mossy, w.generated, wl_hi)
         if marrow.WorldRead.block_state_id(hi_full) is .Some(uid) {
-            marrow.WorldWrite.set_block(w.dim, w.x, w.y + 1i32, w.z, uid)
+            if uid != cur_hi_id {
+                marrow.WorldWrite.set_block(w.dim, w.x, w.y + 1i32, w.z, uid)
+                writes += 1u32
+            }
         }
     }
+    writes
 }
 
 priv fn apply_mining_overrides(mut st: LiveState) needs { marrow.WorldWrite } {
@@ -919,11 +937,20 @@ priv fn send_waystones_to(st: LiveState, player_id: u32) needs { marrow.Net } {
 }
 
 priv fn broadcast_waystones(mut st: LiveState) needs { marrow.WorldRead, marrow.Net } {
+    let _: bool = broadcast_waystones_checking(mut st, 0u32)
+}
+
+/// Broadcasts `SyncWaystones` to all connected players and returns `true` when `watch_pid` was included.
+priv fn broadcast_waystones_checking(mut st: LiveState, watch_pid: u32) -> bool needs { marrow.WorldRead, marrow.Net } {
     let pids: [u32; 128] = [0u32; 128]
     let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let saw_watch: bool = false
     let i: u64 = 0u64
     while i < n.to_u64() && i < 128u64 {
         send_waystones_to(st, pids[i])
+        if watch_pid != 0u32 && pids[i] == watch_pid {
+            saw_watch = true
+        }
         i += 1u64
     }
     // Keep integrated-singleplayer client mirror fresh even if S2C loopback is deferred.
@@ -935,6 +962,7 @@ priv fn broadcast_waystones(mut st: LiveState) needs { marrow.WorldRead, marrow.
             k += 1u64
         }
     }
+    saw_watch
 }
 
 priv fn send_player_sync(mut st: LiveState, player_id: u32, uuid: Uuid128) needs { marrow.Net } {
@@ -1022,6 +1050,7 @@ priv fn open_screen_for_player(
     z: i32,
     can_edit: bool,
     can_toggle_glb: bool,
+    sync_waystones: bool = true,
 ) needs { marrow.WorldWrite, marrow.Net } {
     let sid: u16 = match kind {
         .Waystone => SCREEN_ID_WAYSTONE,
@@ -1031,16 +1060,20 @@ priv fn open_screen_for_player(
     }
     set_session(mut st, player_id, kind, wid)
     send_config_sync(st, player_id)
-    send_waystones_to(st, player_id)
+    if sync_waystones {
+        send_waystones_to(st, player_id)
+    }
     send_player_sync(mut st, player_id, uuid)
     send_s2c(player_id, .OpenScreen { kind, waystone_id: wid, can_edit, can_toggle_global: can_toggle_glb })
     let _: bool = marrow.WorldWrite.open_screen(player_id, sid, dim, x, y, z)
     if !st.client_has_remote_sync {
-        st.client_waystones.clear()
-        let i: u64 = 0u64
-        while i < st.store.waystones.len() {
-            st.client_waystones.push(clone_waystone(st.store.waystones[i]))
-            i += 1u64
+        if sync_waystones {
+            st.client_waystones.clear()
+            let i: u64 = 0u64
+            while i < st.store.waystones.len() {
+                st.client_waystones.push(clone_waystone(st.store.waystones[i]))
+                i += 1u64
+            }
         }
         apply_client_open_screen(mut st, kind, wid, can_edit, can_toggle_glb)
     }
@@ -1522,6 +1555,7 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, ma
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     sl[0u64].cfg = load_config()
     sl[0u64].mining_dirty = true
+    sl[0u64].render.load_failed = false
     let pids: [u32; 128] = [0u32; 128]
     let n: u32 = marrow.WorldRead.player_list(mut pids)
     let i: u64 = 0u64
@@ -1544,6 +1578,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
     sl[0u64].client_player = PlayerWaystoneData.new(uuid_nil())
     sl[0u64].client_has_remote_sync = false
     sl[0u64].last_deny = .None
+    sl[0u64].render.load_failed = false
     sl[0u64].cfg = load_config()
 
     let (w_present, w_opt): (bool, Option<Vec<u8>>) = load_blob_checked(SAVE_KEY_WORLD, SAVE_WORLD_MAX_BYTES)
@@ -2136,9 +2171,9 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 }
 
 /// Ensures a worldgen/command-placed waystone at `(dim, x, y, z)` has a `WaystoneRecord`.
-priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option<u64> needs { marrow.WorldRead, marrow.Save, marrow.Net } {
+priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option<(u64, bool)> needs { marrow.WorldRead, marrow.Save } {
     if store_find_at_either_half(st.store, ev.dim, ev.x, ev.y, ev.z) is .Some((idx, _u)) {
-        return .Some(idx)
+        return .Some((idx, false))
     }
     let .Some(variant) = resolve_variant_from_event(ev) else {
         return .None
@@ -2146,7 +2181,7 @@ priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option
     let (ev_f, is_upper, is_mossy, is_gen, is_wl): (Option<Facing>, bool, bool, bool, bool) = read_event_waystone_state(ev)
     let by: i32 = if is_upper { ev.y - 1i32 } else { ev.y }
     if store_find_at_lower(st.store, ev.dim, ev.x, by, ev.z) is .Some(idx2) {
-        return .Some(idx2)
+        return .Some((idx2, false))
     }
     let facing: Facing = ev_f ?? .North
     let dim_name: str = resolve_dim_name(ev.dim)
@@ -2180,8 +2215,10 @@ priv fn ensure_waystone_at(mut st: LiveState, ev: marrow.EventContext) -> Option
         st.mining_dirty = true
     }
     mark_dirty(mut st)
-    broadcast_waystones(mut st)
-    store_find_by_id(st.store, id)
+    match store_find_by_id(st.store, id) {
+        .Some(idx) => .Some((idx, true)),
+        .None => .None,
+    }
 }
 
 /// Handles right-clicking either half of a waystone (vine/shears, item bind/scroll/debugger, payment redeem, discover, open GUI).
@@ -2192,10 +2229,11 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     }
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
-    let .Some(idx) = ensure_waystone_at(mut sl[0u64], ev) else {
+    let .Some((idx, created)) = ensure_waystone_at(mut sl[0u64], ev) else {
         release_state(move lease)
         return
     }
+    let need_broadcast: bool = created
     let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
     let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
     let held_slot: u16 = hand_slot_index(ev.player_id, ev.hand)
@@ -2208,12 +2246,14 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     if item_kind_from_hash(held_h) is .Some(kind) {
         if kind == .LocalVoid || kind == .VoidTotem {
             handle_bind_item_on_waystone(mut sl[0u64], ev.player_id, held_slot, kind, idx)
+            if need_broadcast { broadcast_waystones(mut sl[0u64]) }
             marrow.Core.cancel_event()
             release_state(move lease)
             return
         }
         if kind == .WaystoneScroll {
             handle_scroll_write_on_waystone(mut sl[0u64], ev.player_id, held_slot)
+            if need_broadcast { broadcast_waystones(mut sl[0u64]) }
             marrow.Core.cancel_event()
             release_state(move lease)
             return
@@ -2221,6 +2261,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
         if kind == .WaystoneDebugger {
             let msg: str = format_debug_waystone(sl[0u64].store.waystones[idx])
             notify_player(mut sl[0u64], ev.player_id, false, msg)
+            if need_broadcast { broadcast_waystones(mut sl[0u64]) }
             marrow.Core.cancel_event()
             release_state(move lease)
             return
@@ -2234,6 +2275,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
         if (held_h == content.id_hash_full(ITEM_WATER_BUCKET) && !is_wl)
             || (held_h == content.id_hash_full(ITEM_BUCKET) && is_wl)
         {
+            if need_broadcast { broadcast_waystones(mut sl[0u64]) }
             release_state(move lease)
             return
         }
@@ -2255,8 +2297,9 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 let _: bool = shrink_slot_one(ev.player_id, held_slot)
             }
             mark_dirty(mut sl[0u64])
-            broadcast_waystones(mut sl[0u64])
+            need_broadcast = true
         }
+        if need_broadcast { broadcast_waystones(mut sl[0u64]) }
         marrow.Core.cancel_event()
         release_state(move lease)
         return
@@ -2283,9 +2326,10 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
                 sync_waystone_blockstates(snap, true)
                 mark_dirty(mut sl[0u64])
-                broadcast_waystones(mut sl[0u64])
+                need_broadcast = true
             }
         }
+        if need_broadcast { broadcast_waystones(mut sl[0u64]) }
         marrow.Core.cancel_event()
         release_state(move lease)
         return
@@ -2293,12 +2337,14 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
 
     // Ignore secondary offhand empty click when main hand already handled/opened.
     if ev.hand == 1u8 {
+        if need_broadcast { broadcast_waystones(mut sl[0u64]) }
         release_state(move lease)
         return
     }
 
     let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
     if uuid_is_nil(uuid) {
+        if need_broadcast { broadcast_waystones(mut sl[0u64]) }
         release_state(move lease)
         return
     }
@@ -2338,6 +2384,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 mark_dirty(mut sl[0u64])
             }
         }
+        if need_broadcast { broadcast_waystones(mut sl[0u64]) }
         marrow.Core.cancel_event()
         release_state(move lease)
         return
@@ -2348,6 +2395,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     let is_glb: bool = sl[0u64].store.waystones[idx].is_global
     let wname: str = sl[0u64].store.waystones[idx].name.clone()
     let .Some(pidx) = store_ensure_player(mut sl[0u64].store, uuid) else {
+        if need_broadcast { broadcast_waystones(mut sl[0u64]) }
         release_state(move lease)
         return
     }
@@ -2360,6 +2408,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 let undo: Vec<(u16, marrow.StackHandle)> = Vec.new<(u16, marrow.StackHandle)>()
                 if !remove_player_item_atomic(ev.player_id, disc_h, disc_amt, mut undo) {
                     notify_player(mut sl[0u64], ev.player_id, false, "Missing ${disc_amt} of discover item: ${disc_id}")
+                    if need_broadcast { broadcast_waystones(mut sl[0u64]) }
                     marrow.Core.cancel_event()
                     release_state(move lease)
                     return
@@ -2372,14 +2421,19 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
         mark_dirty(mut sl[0u64])
     }
 
-    // Claim ownership if currently unowned; otherwise refresh active blockstate.
+    // Claim ownership if currently unowned; otherwise refresh active blockstate only if drifted.
     if uuid_is_nil(sl[0u64].store.waystones[idx].owner) {
         let pname: str = resolve_player_name(ev.player_id)
         set_waystone_owner(mut sl[0u64], idx, uuid, pname)
-        broadcast_waystones(mut sl[0u64])
+        need_broadcast = true
     } else {
         let snap: WaystoneRecord = clone_waystone(sl[0u64].store.waystones[idx])
         sync_waystone_blockstates(snap, true)
+    }
+    let actor_synced: bool = if need_broadcast {
+        broadcast_waystones_checking(mut sl[0u64], ev.player_id)
+    } else {
+        false
     }
 
     let can_ed: bool = can_edit_waystone(sl[0u64].store.waystones[idx], uuid, perm)
@@ -2388,7 +2442,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     let wx: i32 = sl[0u64].store.waystones[idx].x
     let wy: i32 = sl[0u64].store.waystones[idx].y
     let wz: i32 = sl[0u64].store.waystones[idx].z
-    open_screen_for_player(mut sl[0u64], ev.player_id, uuid, .Waystone, wid, wdim, wx, wy, wz, can_ed, can_tg)
+    open_screen_for_player(mut sl[0u64], ev.player_id, uuid, .Waystone, wid, wdim, wx, wy, wz, can_ed, can_tg, !actor_synced)
     marrow.Core.cancel_event()
     release_state(move lease)
 }
@@ -3165,7 +3219,10 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     let ch: u64 = marrow.channel_hash(NET_CHANNEL_S2C)
-    let buf: Vec<u8> = Vec.filled<u8>(NET_S2C_MAX_BYTES, 0u8)
+    let buf: Vec<u8> = std.mem.take<Vec<u8>>(mut sl[0u64].s2c_buf)
+    if buf.len() < NET_S2C_MAX_BYTES {
+        buf = Vec.filled<u8>(NET_S2C_MAX_BYTES, 0u8)
+    }
     let handled: u64 = 0u64
     while handled < NET_RECV_PER_HOOK {
         let .Some((_from, len)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else {
@@ -3228,6 +3285,7 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
             },
         }
     }
+    sl[0u64].s2c_buf = move buf
     release_state(move lease)
 }
 

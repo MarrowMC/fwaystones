@@ -123,22 +123,32 @@ priv fn ensure_watcher_uploaded(mut cache: WatcherRenderCache) -> bool needs { m
         return false
     }
     let path_h: u64 = content.id_hash_full(ASSET_ABYSS_WATCHER_PNG)
-    let empty: [u8; 0] = []
-    let need_i: i64 = marrow.Assets.read_asset(path_h, mut empty)
+    // Read directly into a 4 KiB stack buffer so the bundled 2,204 B PNG loads in one call.
+    let small: [u8; 4096] = [0u8; 4096]
+    let need_i: i64 = marrow.Assets.read_asset(path_h, mut small)
     if need_i <= 0i64 || need_i > 262_144i64 {
         cache.load_failed = true
         return false
     }
-    let png: Vec<u8> = Vec.filled<u8>(need_i.to_u64(), 0u8)
-    let got: i64 = marrow.Assets.read_asset(path_h, mut png.view_of_mut())
-    if got != need_i {
-        cache.load_failed = true
-        return false
-    }
-    let decoded: Option<image.RgbaImage> = try {
-        .Some(image.decode_png_rgba8(png.view_of())?)
-    } catch {
-        std.Malformed { .. } => .None,
+    let need: u64 = need_i.to_u64()
+    let decoded: Option<image.RgbaImage> = if need <= 4096u64 {
+        try {
+            .Some(image.decode_png_rgba8(small[0u64..need])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    } else {
+        let png: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Assets.read_asset(path_h, mut png.view_of_mut())
+        if got != need_i {
+            cache.load_failed = true
+            return false
+        }
+        try {
+            .Some(image.decode_png_rgba8(png.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
     }
     let .Some(img) = decoded else {
         cache.load_failed = true
@@ -226,32 +236,16 @@ pub fn render_active_watchers(
     waystones: [WaystoneRecord],
     tick: u64,
 ) needs { marrow.Assets, marrow.Gpu, marrow.WorldRead } {
-    if waystones.is_empty() {
-        return
-    }
     let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
         return
     }
-    // Fast check before attempting lazy asset upload.
-    let any_visible: bool = false
-    let ci: u64 = 0u64
-    while ci < waystones.len() {
-        if waystones[ci].dim == cam.dim && waystone_is_active(waystones[ci]) {
-            let dx: f64 = (waystones[ci].x.to_f64() + 0.5f64) - cam.x
-            let dy: f64 = (waystones[ci].y.to_f64() + 1.75f64) - cam.y
-            let dz: f64 = (waystones[ci].z.to_f64() + 0.5f64) - cam.z
-            if dx * dx + dy * dy + dz * dz <= RENDER_MAX_DIST_SQ {
-                any_visible = true
-                break
-            }
-        }
-        ci += 1u64
-    }
-    if !any_visible {
+    // Pre-warm on the first valid render frame so first waystone activation does
+    // not pay PNG decode, mesh build, and GPU upload mid-gameplay.
+    if !ensure_watcher_uploaded(mut cache) {
         return
     }
-    if !ensure_watcher_uploaded(mut cache) {
+    if waystones.is_empty() {
         return
     }
     let uv_rect: [u16; 4] = watcher_frame_uv_rect(tick, cache.frame_count)
