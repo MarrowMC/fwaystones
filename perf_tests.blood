@@ -1,0 +1,202 @@
+namespace fwaystones
+
+// `marrow.SimHost` regression tests for issue #5 (first waystone activation hitch).
+
+priv fn count_sync_waystones_for(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+) -> (u64, bool) {
+    let ch: u64 = marrow.channel_hash(NET_CHANNEL_S2C)
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut st: marrow.SimState| -> (u64, bool) {
+        let count: u64 = 0u64
+        let last_owned: bool = false
+        let i: u64 = 0u64
+        while i < st.sent.len() {
+            let pkt: marrow.SentPacket = st.sent[i]
+            if pkt.channel == ch {
+                if pkt.target is .Player { player_id } && player_id == pid {
+                    if decode_s2c(pkt.payload.view_of()) is .Some(.SyncWaystones { waystones }) {
+                        count += 1u64
+                        last_owned = !waystones.is_empty() && !uuid_is_nil(waystones[0u64].owner)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        (count, last_owned)
+    })
+}
+
+priv fn clear_sent(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.sent.clear()
+    })
+}
+
+test "sim_watcher_prewarms_on_empty_frame_and_latches_failure" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // First render frame with no asset registered latches `load_failed`.
+        on_world_render_instanced()
+        {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].render.load_failed
+            assert sl[0u64].render.mesh_id == 0u32 && sl[0u64].render.tex_id == 0u32
+            release_state(move lease)
+        }
+
+        // Register a valid 16x32 (2-frame) opaque RGBA8 PNG and confirm no per-frame retry.
+        let rgba: Vec<u8> = Vec.filled<u8>(16u64 * 32u64 * 4u64, 255u8)
+        let png: Vec<u8> = image.encode_png_rgba8(16u32, 32u32, rgba.view_of(), false)
+        let path_h: u64 = content.id_hash_full(ASSET_ABYSS_WATCHER_PNG)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.assets.insert(path_h, png.clone())
+        })
+        on_world_render_instanced()
+        {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].render.load_failed
+            assert sl[0u64].render.mesh_id == 0u32
+            release_state(move lease)
+        }
+
+        // Reload clears `load_failed`; next frame pre-warms even with 0 waystones and emits 0 draws.
+        on_config_reload()
+        on_world_render_instanced()
+        let (mid, tid): (u32, u32) = {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert !sl[0u64].render.load_failed
+            assert sl[0u64].render.mesh_id != 0u32 && sl[0u64].render.tex_id != 0u32
+            assert sl[0u64].render.frame_count == 2u32
+            let pair: (u32, u32) = (sl[0u64].render.mesh_id, sl[0u64].render.tex_id)
+            release_state(move lease)
+            pair
+        }
+        let draws: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+            st.mesh_draws.len()
+        })
+        assert draws == 0u64
+
+        // Subsequent frame keeps the same uploaded handles without re-uploading.
+        on_world_render_instanced()
+        {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].render.mesh_id == mid && sl[0u64].render.tex_id == tid
+            release_state(move lease)
+        }
+
+        on_shutdown()
+        assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    }
+}
+
+test "sim_first_activation_coalesces_sync_waystones_and_skips_noop_blockstate" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_sim_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        build_floor(sim, 0i32, 0i32, 64i32, 0i32)
+        let _u1: Uuid128 = add_survival_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+        let _u2: Uuid128 = add_survival_player(sim, 2u32, "Bob", 0i32, 2.5f64, 64.0f64, -0.5f64, marrow.GAME_MODE_SURVIVAL)
+
+        // Place an unowned, unrecorded worldgen waystone directly in the world.
+        let low_off: str = format_waystone_state_name(.Stone, .North, false, false, false, true, false)
+        let hi_off: str = format_waystone_state_name(.Stone, .North, true, false, false, true, false)
+        let assert .Some(low_off_id) = marrow.WorldRead.block_state_id(low_off)
+        let assert .Some(hi_off_id) = marrow.WorldRead.block_state_id(hi_off)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, low_off_id)
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, hi_off_id)
+        assert live_snapshot().waystone_count == 0u64
+
+        clear_sent(sim)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+
+        // Exactly one `SyncWaystones` per connected player (with ownership already set).
+        let (a_cnt, a_owned): (u64, bool) = count_sync_waystones_for(sim, 1u32)
+        let (b_cnt, b_owned): (u64, bool) = count_sync_waystones_for(sim, 2u32)
+        assert a_cnt == 1u64 && a_owned
+        assert b_cnt == 1u64 && b_owned
+
+        // Already-active waystone performs 0 redundant blockstate writes.
+        let assert .Some(snap) = live_waystone_at(0i32, 0i32, 64i32, 0i32)
+        assert waystone_is_active(snap)
+        assert sync_waystone_blockstates_count(snap, true) == 0u32
+
+        let seq_before: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+            st.block_changes.next_seq
+        })
+        clear_sent(sim)
+        interact_ws(sim, 1u32, 0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        let seq_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+            st.block_changes.next_seq
+        })
+        assert seq_after == seq_before
+        let (a2, _): (u64, bool) = count_sync_waystones_for(sim, 1u32)
+        let (b2, _): (u64, bool) = count_sync_waystones_for(sim, 2u32)
+        assert a2 == 1u64 && b2 == 0u64
+
+        // If only the lower half drifts back to `active=false`, only that half is rewritten.
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, low_off_id)
+        assert sync_waystone_blockstates_count(snap, true) == 1u32
+        assert sync_waystone_blockstates_count(snap, true) == 0u32
+
+        on_shutdown()
+    }
+}
+
+test "sim_on_net_s2c_reuses_scratch_buffer" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_sim_world(sim)
+    let ch: u64 = marrow.channel_hash(NET_CHANNEL_S2C)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].s2c_buf.is_empty()
+            release_state(move lease)
+        }
+
+        let assert .Some(p1) = encode_s2c(.Notify { overlay: false, text: "first" })
+        marrow.sim_push_packet(sim, ch, 0u32, p1.view_of())
+        on_net_s2c()
+        let cap1: u64 = {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].s2c_buf.len() == NET_S2C_MAX_BYTES
+            assert sl[0u64].ui.status_text == "first"
+            let c: u64 = sl[0u64].s2c_buf.cap()
+            release_state(move lease)
+            c
+        }
+
+        let assert .Some(p2) = encode_s2c(.Notify { overlay: false, text: "second" })
+        let assert .Some(p3) = encode_s2c(.SyncWaystones { waystones: Vec.new<WaystoneRecord>() })
+        marrow.sim_push_packet(sim, ch, 0u32, p2.view_of())
+        marrow.sim_push_packet(sim, ch, 0u32, p3.view_of())
+        on_net_s2c()
+        {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            assert sl[0u64].s2c_buf.len() == NET_S2C_MAX_BYTES
+            assert sl[0u64].s2c_buf.cap() == cap1
+            assert sl[0u64].ui.status_text == "second"
+            assert sl[0u64].client_has_remote_sync
+            release_state(move lease)
+        }
+
+        on_shutdown()
+    }
+}
